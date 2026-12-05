@@ -138,7 +138,8 @@ fn setting_a_clips_properties_changes_only_that_clip() {
     let (mut project, id) = a_project_with_a_clip();
     let mut wanted = data_of(&project, id);
     wanted.gain_db = -6.0;
-    wanted.filter.cutoff_hz = 900.0;
+    let block = wanted.add_filter().unwrap();
+    wanted.filter_block_mut(block).unwrap().filter.cutoff_hz = 900.0;
     wanted.fade_in = Fade {
         frames: 4096,
         curve: FadeCurve::SCurve,
@@ -919,4 +920,82 @@ fn redoing_an_import_at_a_row_index_puts_it_back_at_that_index() {
 
     assert_eq!(stack(&project), ["Drums", "Take.wav", "Bass", "Keys"]);
     assert_eq!(command.lane(), Some(made), "under the id it minted first");
+}
+
+// ---------------------------------------------- a stack of filters (#63) ---
+//
+// A song saved with the single filter opens with that filter as its first
+// block, so nothing it plays sounds different; a song using a stack is
+// written as format 4, so a build from before stacks refuses it rather than
+// opening it without them.
+
+fn saved_as_format_3_with_a_single_filter(cutoff: f32) -> std::path::PathBuf {
+    let (project, id) = a_project_with_a_clip();
+    let dir = std::env::temp_dir().join(format!(
+        "fontelle-filter-stack-{cutoff}-{}.fontelle",
+        std::process::id()
+    ));
+    std::fs::remove_dir_all(&dir).ok();
+    fontelle_model::save_project(&project, &dir).unwrap();
+    let path = dir.join("project.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["meta"]["format_version"] = serde_json::json!(3);
+    // What a format-3 build wrote: one `filter` on every audio clip.
+    let mut single = serde_json::to_value(fontelle_types::FilterConfig::new()).unwrap();
+    single["cutoff_hz"] = serde_json::json!(cutoff);
+    let key = serde_json::to_value(id).unwrap();
+    let clips = json["clips"].as_array_mut().unwrap();
+    let pair = clips
+        .iter_mut()
+        .find(|pair| pair[0] == key)
+        .expect("the clip in the file");
+    pair[1]["source"]["Audio"]["filter"] = single;
+    std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+    dir
+}
+
+#[test]
+fn a_format_3_clip_with_its_filter_set_opens_with_it_as_the_first_block() {
+    let dir = saved_as_format_3_with_a_single_filter(700.0);
+    let back = fontelle_model::load_project(&dir).unwrap();
+    let data = back
+        .clips
+        .values()
+        .find_map(|c| match &c.source {
+            ClipSource::Audio(d) => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(data.filters.len(), 1, "{:?}", data.filters);
+    assert_eq!(data.filters[0].filter.cutoff_hz, 700.0);
+    assert!(!data.filters[0].bypass);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_format_3_clip_with_its_filter_wide_open_opens_with_no_blocks() {
+    let dir = saved_as_format_3_with_a_single_filter(fontelle_types::MAX_FILTER_HZ);
+    let back = fontelle_model::load_project(&dir).unwrap();
+    let blocks: usize = back
+        .clips
+        .values()
+        .map(|c| match &c.source {
+            ClipSource::Audio(d) => d.filters.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(blocks, 0, "a filter that did nothing is no block");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_song_with_a_stack_is_format_4_and_one_without_is_not() {
+    let (mut project, id) = a_project_with_a_clip();
+    assert!(project.format_needed() < 4);
+    let mut data = data_of(&project, id);
+    data.add_filter().unwrap();
+    SetAudioClip::new(id, data).apply(&mut project).unwrap();
+    assert_eq!(project.format_needed(), 4);
+    assert_eq!(fontelle_model::PROJECT_FORMAT_VERSION, 4);
 }

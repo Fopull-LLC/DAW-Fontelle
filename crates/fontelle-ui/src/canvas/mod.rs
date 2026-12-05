@@ -50,13 +50,14 @@ mod welcome;
 
 pub use audio_clip::{ANALYZE_CLIP, audio_analyze_button};
 pub use audio_clip::{
-    AUDIO_ROWS, AudioControl, AudioEditorLayout, AudioField, MASTER_ROUTE, MAX_CLIP_PITCH,
-    MIN_CLIP_PITCH, audio_editor_content_height, audio_editor_hit, audio_editor_layout,
-    audio_knob_rect, audio_row_choices, audio_row_chosen, audio_row_control,
-    audio_row_control_rect, audio_row_fraction, audio_row_is_on, audio_row_label,
-    audio_row_neutral, audio_row_tip, audio_row_value, audio_row_value_at, audio_slider_at,
-    audio_slider_x_of, choose_audio_route, choose_audio_row, copy_audio_field, nudge_audio_row,
-    nudge_route, set_audio_row_fraction, toggle_audio_row,
+    AUDIO_ROWS, AudioControl, AudioEditorLayout, AudioField, FilterBlockParts, MASTER_ROUTE,
+    MAX_CLIP_PITCH, MIN_CLIP_PITCH, audio_editor_content_height, audio_editor_hit,
+    audio_editor_layout, audio_knob_rect, audio_row_block, audio_row_caption, audio_row_choices,
+    audio_row_chosen, audio_row_control, audio_row_control_rect, audio_row_filter_param,
+    audio_row_fraction, audio_row_is_on, audio_row_label, audio_row_neutral, audio_row_tip,
+    audio_row_value, audio_row_value_at, audio_rows, audio_slider_at, audio_slider_x_of,
+    choose_audio_route, choose_audio_row, copy_audio_field, filter_block_parts, nudge_audio_row,
+    nudge_route, set_audio_row_fraction, set_audio_row_from_text, toggle_audio_row,
 };
 pub use automation::{
     AutomationBlock, CURVE_SHAPES, automation_block, automation_polyline, block_tick_at,

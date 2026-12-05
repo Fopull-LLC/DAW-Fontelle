@@ -6528,6 +6528,14 @@ impl Session {
                 };
                 Some(f64::from((data.pan + 1.0).clamp(0.0, 2.0) / 2.0))
             }
+            // One knob of one block in a clip's filter stack (#63), through
+            // the same travel the window and the player use.
+            ParamTarget::ClipFilter { clip, block, param } => {
+                let ClipSource::Audio(data) = &self.project.clips.get(clip)?.source else {
+                    return None;
+                };
+                Some(f64::from(param.get(&data.filter_block(block)?.filter)))
+            }
             ParamTarget::Insert { track, slot, param } => {
                 let insert = self.project.mixer.tracks.get(track)?.inserts.get(slot)?;
                 // A hosted plugin's parameters are stored plain, in the

@@ -111,6 +111,7 @@ impl Rig {
             gain_curve: Vec::new(),
             pan_curve: Vec::new(),
             beats: Vec::new(),
+            filter_curves: Vec::new(),
             data,
         }
     }
@@ -924,4 +925,112 @@ fn ignore_tempo_reads_at_the_files_own_rate() {
     assert!(!clip.stretch.follows_block());
     assert!((clip.read_ratio(48_000, 48_000.0, 4000) - 1.0).abs() < 1e-9);
     assert_eq!(ClipStretch::IgnoreTempo.label(), "Ignore tempo");
+}
+
+// ------------------------------------------- a stack of filters (#63) ---
+//
+// Ty, 2026-12-05: *"this lets you easily do basic eqing without needing it
+// on a track"*. A clip's filters run in order, top to bottom, each with its
+// own state; a bypassed one passes the sound untouched; and a lane on one
+// block's knob moves that block.
+
+/// A 48 kHz mono buffer of two tones, one low and one high, so a low-pass
+/// and a high-pass each have something to take away.
+fn two_tones(frames: usize) -> AudioBuffer {
+    AudioBuffer {
+        data: Arc::from(
+            (0..frames)
+                .map(|i| {
+                    let t = i as f32 / 48_000.0;
+                    0.4 * (t * 110.0 * std::f32::consts::TAU).sin()
+                        + 0.4 * (t * 6_000.0 * std::f32::consts::TAU).sin()
+                })
+                .collect::<Vec<f32>>(),
+        ),
+        sample_rate: 48_000,
+        channels: 1,
+    }
+}
+
+/// `dry` through `filters` one after the other, offline.
+fn through(dry: &[f32], filters: &[fontelle_types::FilterConfig]) -> Vec<f32> {
+    let mut out = dry.to_vec();
+    for config in filters {
+        let mut f = fontelle_fx::Filter::new();
+        f.prepare(RATE);
+        for chunk in out.chunks_mut(512) {
+            let mut sides: [&mut [f32]; 1] = [chunk];
+            f.process(&mut sides, config, 120.0);
+        }
+    }
+    out
+}
+
+#[test]
+fn a_clips_filters_run_in_order_each_after_the_one_above() {
+    let frames = 24_000;
+    let mut r = rig(two_tones(frames));
+    let dry_clip = r.clip(frames as i64);
+    let placed_dry = r.placement(dry_clip.clone(), 0, frames as i64);
+    let dry = r.render(&[placed_dry], 0, frames, 512);
+
+    let mut stacked = dry_clip.clone();
+    let low = stacked.add_filter().unwrap();
+    let high = stacked.add_filter().unwrap();
+    stacked.filter_block_mut(low).unwrap().filter.cutoff_hz = 2_000.0;
+    let hp = &mut stacked.filter_block_mut(high).unwrap().filter;
+    hp.shape = fontelle_types::FilterShape::HighPass12;
+    hp.cutoff_hz = 400.0;
+    let configs: Vec<_> = stacked.filters.iter().map(|b| b.filter).collect();
+    let placed = r.placement(stacked, 0, frames as i64);
+    let out = r.render(&[placed], 0, frames, 512);
+    let expected = through(&dry, &configs);
+    let worst = out
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-3, "{worst} from the two filters in series");
+    assert!(rms(&out) < rms(&dry) * 0.3, "both tones mostly gone");
+}
+
+#[test]
+fn a_bypassed_filter_passes_the_sound_untouched() {
+    let frames = 12_000;
+    let mut r = rig(two_tones(frames));
+    let clip = r.clip(frames as i64);
+    let placed_dry = r.placement(clip.clone(), 0, frames as i64);
+    let dry = r.render(&[placed_dry], 0, frames, 512);
+    let mut bypassed = clip;
+    let id = bypassed.add_filter().unwrap();
+    bypassed.filter_block_mut(id).unwrap().filter.cutoff_hz = 200.0;
+    bypassed.filter_block_mut(id).unwrap().bypass = true;
+    let placed_out = r.placement(bypassed, 0, frames as i64);
+    let out = r.render(&[placed_out], 0, frames, 512);
+    assert_eq!(out, dry);
+}
+
+#[test]
+fn a_lane_on_one_blocks_cutoff_moves_that_block() {
+    let frames = 24_000;
+    let mut r = rig(two_tones(frames));
+    let mut clip = r.clip(frames as i64);
+    let id = clip.add_filter().unwrap();
+    // The knob itself is wide open; the lane closes it to the bottom.
+    clip.filter_block_mut(id).unwrap().filter.cutoff_hz = fontelle_types::MAX_FILTER_HZ;
+    let placed_open = r.placement(clip.clone(), 0, frames as i64);
+    let open = r.render(&[placed_open], 0, frames, 512);
+    let mut placed = r.placement(clip, 0, frames as i64);
+    placed.filter_curves = vec![fontelle_types::ClipFilterCurve {
+        block: id,
+        param: fontelle_types::ClipFilterParam::Cutoff,
+        points: vec![(0, 0.0), (frames as i64, 0.0)],
+    }];
+    let closed = r.render(&[placed], 0, frames, 512);
+    assert!(
+        rms(&closed[4_000..]) < rms(&open[4_000..]) * 0.2,
+        "the lane closed the filter: {} against {}",
+        rms(&closed[4_000..]),
+        rms(&open[4_000..])
+    );
 }

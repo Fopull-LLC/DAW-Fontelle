@@ -438,8 +438,10 @@ fn a_clip_written_to_json_and_read_back_is_the_same_clip() {
         curve: FadeCurve::SCurve,
         tension: 0.0,
     };
-    c.filter.cutoff_hz = 800.0;
-    c.filter.resonance = 0.4;
+    let block = c.add_filter().unwrap();
+    let filter = &mut c.filter_block_mut(block).unwrap().filter;
+    filter.cutoff_hz = 800.0;
+    filter.resonance = 0.4;
     c.reverse = true;
     let text = serde_json::to_string(&c).expect("a clip serialises");
     let back: AudioClipData = serde_json::from_str(&text).expect("and reads back");

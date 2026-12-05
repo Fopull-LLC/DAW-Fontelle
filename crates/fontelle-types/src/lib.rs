@@ -45,8 +45,10 @@ mod wavetable_edit;
 pub use analyze_insert::{AnalyzeConfig, AnalyzePreset, ArmMode};
 pub use asset::{AssetKind, AssetRef};
 pub use audio_clip::{
-    AudioClipData, AudioPlacement, ClipLoopMode, ClipStretch, Fade, FadeCurve, MAX_CLIP_GAIN_DB,
-    MAX_CLIP_SPEED, MIN_CLIP_GAIN_DB, MIN_CLIP_SPEED, bend, tension_for_midpoint,
+    AudioClipData, AudioPlacement, CLIP_FILTER_GAIN_DB, ClipFilterBlock, ClipFilterCurve,
+    ClipFilterParam, ClipLoopMode, ClipStretch, Fade, FadeCurve, MAX_CLIP_FILTERS,
+    MAX_CLIP_GAIN_DB, MAX_CLIP_SPEED, MIN_CLIP_GAIN_DB, MIN_CLIP_SPEED, NEW_FILTER_CUTOFF_HZ, bend,
+    filter_does_something, tension_for_midpoint,
 };
 pub use base64::{decode_base64, encode_base64};
 pub use curve::CurveShape;

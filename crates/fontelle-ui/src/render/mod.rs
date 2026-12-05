@@ -3597,12 +3597,42 @@ fn draw_audio_editor(
             draw_audio_knob(scene, theme, labels, chrome, *field, *rect);
             continue;
         }
+        // A filter block's header and the button under the stack (#63).
+        if control == AudioControl::Block {
+            draw_filter_block_header(scene, theme, labels, chrome, *field, *rect);
+            continue;
+        }
+        if control == AudioControl::Button {
+            let hot = chrome.hover == Some(*field);
+            let button = rect.inset(2.0);
+            fill_rect_rounded(
+                scene,
+                button,
+                m.corner_radius,
+                if hot { p.selection } else { p.panel_header },
+            );
+            // Outlined, so it reads as a button before a hand is over it.
+            stroke_rect_rounded(scene, button, m.corner_radius, 1.0, p.border);
+            let caption = crate::canvas::audio_row_caption(chrome.clip, *field);
+            if let Some(text) = labels.get(caption.as_ref()) {
+                draw_text_clipped(
+                    scene,
+                    text,
+                    button,
+                    button.x + (button.width - text.width) / 2.0,
+                    button.y + (button.height - text.height) / 2.0,
+                    p.text,
+                );
+            }
+            continue;
+        }
         let heading = control == AudioControl::None;
         if !heading && chrome.hover == Some(*field) {
             fill_rect_rounded(scene, rect.inset(1.0), m.corner_radius, p.panel_header);
         }
         let inset = m.panel_padding.min(rect.width);
-        if let Some(text) = labels.get(crate::canvas::audio_row_label(*field)) {
+        let caption = crate::canvas::audio_row_caption(chrome.clip, *field);
+        if let Some(text) = labels.get(caption.as_ref()) {
             draw_text_clipped(
                 scene,
                 text,
@@ -3626,7 +3656,7 @@ fn draw_audio_editor(
         match control {
             AudioControl::None => {}
             // Handled above, before the row-style label and track are drawn.
-            AudioControl::Knob => {}
+            AudioControl::Knob | AudioControl::Block | AudioControl::Button => {}
             AudioControl::Slider => draw_audio_track(scene, theme, chrome, *field, track),
             AudioControl::Switch => {
                 let on = crate::canvas::audio_row_is_on(chrome.clip, *field);
@@ -3668,6 +3698,74 @@ fn draw_audio_editor(
             },
         );
     }
+    // Where a carried filter block would land (#63).
+    if let Some(y) = chrome.drop_line {
+        fill_rect(
+            scene,
+            Rect::new(l.waveform.x, y - 1.0, l.waveform.width, 2.0),
+            p.accent,
+        );
+    }
+}
+
+/// A filter block's header (#63): a grip of three lines at the front, the
+/// block's name by its place in the stack, its bypass switch (on is heard),
+/// and a bin at the end. A bypassed block's name is greyed, so a stack read
+/// down the panel says which blocks are doing anything.
+fn draw_filter_block_header(
+    scene: &mut Scene,
+    theme: &Theme,
+    labels: &Labels,
+    chrome: &AudioEditorChrome<'_>,
+    field: crate::canvas::AudioField,
+    row: Rect,
+) {
+    let p = &theme.palette;
+    let m = &theme.metrics;
+    let Some(id) = crate::canvas::audio_row_block(field) else {
+        return;
+    };
+    let bypassed = chrome
+        .clip
+        .filter_block(id)
+        .is_some_and(|block| block.bypass);
+    let carried = chrome.carried == Some(id);
+    let ground = if carried || chrome.hover == Some(field) {
+        p.selection
+    } else {
+        p.panel_header
+    };
+    fill_rect_rounded(scene, row.inset(1.0), m.corner_radius, ground);
+    let parts = crate::canvas::filter_block_parts(row, m);
+    // The grip: three short rules, the mark every list uses for "move me".
+    let g = parts.grip;
+    let w = (g.width * 0.45).max(4.0);
+    for i in 0..3 {
+        let y = g.y + g.height / 2.0 + (i as f32 - 1.0) * 4.0;
+        fill_rect(
+            scene,
+            Rect::new(g.x + (g.width - w) / 2.0, y.round() - 0.5, w, 1.5),
+            p.text_muted,
+        );
+    }
+    let caption = crate::canvas::audio_row_caption(chrome.clip, field);
+    if let Some(text) = labels.get(caption.as_ref()) {
+        draw_text_clipped(
+            scene,
+            text,
+            parts.name,
+            parts.name.x,
+            row.y + (row.height - text.height) / 2.0,
+            if bypassed { p.text_muted } else { p.text },
+        );
+    }
+    draw_audio_switch(scene, theme, parts.bypass, !bypassed);
+    draw_icon(
+        scene,
+        crate::icon::Icon::Trash,
+        parts.remove.inset((parts.remove.height * 0.2).max(2.0)),
+        p.text_muted,
+    );
 }
 
 /// One knob cell on the audio clip editor: the dial, its name under it, and its
@@ -3697,7 +3795,8 @@ fn draw_audio_knob(
     // own line — "descriptions under it", the way a channel-strip knob reads.
     let mut text_y = knob.bottom();
     let room = (cell.bottom() - text_y).max(0.0);
-    if let Some(text) = labels.get(crate::canvas::audio_row_label(field)) {
+    let caption = crate::canvas::audio_row_caption(chrome.clip, field);
+    if let Some(text) = labels.get(caption.as_ref()) {
         let line = text.height.min(room);
         if line > 0.0 {
             draw_text_clipped(
@@ -4271,6 +4370,10 @@ pub struct AudioEditorChrome<'a> {
     /// not see a `Project` (INVARIANT 2).
     pub route_label: &'a str,
     pub hover: Option<crate::canvas::AudioField>,
+    /// The filter block being carried by its grip (#63), drawn lifted.
+    pub carried: Option<u32>,
+    /// Where it would land if let go: a line across the panel at this y.
+    pub drop_line: Option<f32>,
 }
 
 /// The right-click menu (see [`crate::canvas::context_menu_layout`]).

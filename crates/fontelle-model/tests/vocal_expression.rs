@@ -484,7 +484,7 @@ fn every_vocal_part_command_crosses_the_wire_as_itself() {
 
 #[test]
 fn a_song_with_expression_is_format_3_and_comes_back_whole() {
-    assert_eq!(PROJECT_FORMAT_VERSION, 3);
+    const { assert!(PROJECT_FORMAT_VERSION >= 3) };
     let mut f = fixture();
     let mut curve = LaneCurve::default();
     curve.write(0, PPQN, 40, |_| -0.25, NEUTRAL);

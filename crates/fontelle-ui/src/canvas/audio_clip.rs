@@ -59,9 +59,12 @@
 //! from one of those to another. So the whole editor is checkable without a
 //! window (§2.5 of `docs/first-usable-plan.md`).
 
+use std::borrow::Cow;
+
 use fontelle_types::{
-    AudioClipData, ClipLoopMode, ClipStretch, FadeCurve, FilterShape, MAX_CLIP_GAIN_DB,
-    MAX_CLIP_SPEED, MAX_FILTER_HZ, MIN_CLIP_GAIN_DB, MIN_CLIP_SPEED, MIN_FILTER_HZ, Sample,
+    AudioClipData, ClipFilterParam, ClipLoopMode, ClipStretch, FadeCurve, FilterConfig,
+    FilterShape, MAX_CLIP_FILTERS, MAX_CLIP_GAIN_DB, MAX_CLIP_SPEED, MAX_FILTER_HZ,
+    MIN_CLIP_GAIN_DB, MIN_CLIP_SPEED, MIN_FILTER_HZ, Sample,
 };
 
 use crate::layout::Rect;
@@ -96,19 +99,35 @@ pub enum AudioField {
     FadeInCurve,
     FadeOut,
     FadeOutCurve,
-    FilterShape,
+    /// One filter block's header (board report #63): its name, the grip it
+    /// is reordered by, its bypass and its remove — see
+    /// [`filter_block_parts`]. Every block row carries the block's **id**,
+    /// not its place, so a row stays aimed at its block through a reorder.
+    FilterBlock(u32),
+    FilterShape(u32),
     /// *"the cutoff"*.
-    Cutoff,
+    Cutoff(u32),
     /// *"or resonance"*.
-    Resonance,
-    Drive,
+    Resonance(u32),
+    Drive(u32),
+    /// The block's output, a cut or a boost.
+    FilterGain(u32),
+    /// *"+ New filter"*, under the last block.
+    AddFilter,
 }
 
-/// Every row, in the order the editor draws them.
+/// The rows of a clip with no filters, in the order the editor draws them —
+/// [`audio_rows`] for a clip that has some.
 ///
 /// Grouped by what you are doing rather than by what kind of control it is:
 /// how loud, how fast, how it starts and ends, and what colour it is.
-pub const AUDIO_ROWS: [AudioField; 22] = [
+///
+/// The filter section starts **empty**, with its button (board report #63,
+/// Ty, 2026-12-05: *"shows the filter section empty at the start, with a +
+/// new filter button"*). It had been one filter on every clip, its four rows
+/// always there — a section people did not know was a filter until they
+/// turned something.
+pub const AUDIO_ROWS: [AudioField; 19] = [
     AudioField::Heading("Track"),
     AudioField::Route,
     AudioField::Heading("Level"),
@@ -126,12 +145,67 @@ pub const AUDIO_ROWS: [AudioField; 22] = [
     AudioField::FadeInCurve,
     AudioField::FadeOut,
     AudioField::FadeOutCurve,
-    AudioField::Heading("Filter"),
-    AudioField::FilterShape,
-    AudioField::Cutoff,
-    AudioField::Resonance,
-    AudioField::Drive,
+    AudioField::Heading("Filters"),
+    AudioField::AddFilter,
 ];
+
+/// The rows `clip` is drawn with: [`AUDIO_ROWS`], with each of its filter
+/// blocks in stack order between the Filters heading and the button — the
+/// block's header, its shape, and its four knobs. A full stack has no
+/// button.
+pub fn audio_rows(clip: &AudioClipData) -> Vec<AudioField> {
+    let mut rows: Vec<AudioField> = AUDIO_ROWS[..AUDIO_ROWS.len() - 1].to_vec();
+    for block in &clip.filters {
+        let id = block.id;
+        rows.extend([
+            AudioField::FilterBlock(id),
+            AudioField::FilterShape(id),
+            AudioField::Cutoff(id),
+            AudioField::Resonance(id),
+            AudioField::Drive(id),
+            AudioField::FilterGain(id),
+        ]);
+    }
+    if clip.filters.len() < MAX_CLIP_FILTERS {
+        rows.push(AudioField::AddFilter);
+    }
+    rows
+}
+
+/// The block a row belongs to, if it is one of a filter block's.
+pub fn audio_row_block(field: AudioField) -> Option<u32> {
+    match field {
+        AudioField::FilterBlock(id)
+        | AudioField::FilterShape(id)
+        | AudioField::Cutoff(id)
+        | AudioField::Resonance(id)
+        | AudioField::Drive(id)
+        | AudioField::FilterGain(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Which of a block's knobs a row is, for its automation lane.
+pub fn audio_row_filter_param(field: AudioField) -> Option<(u32, ClipFilterParam)> {
+    Some(match field {
+        AudioField::Cutoff(id) => (id, ClipFilterParam::Cutoff),
+        AudioField::Resonance(id) => (id, ClipFilterParam::Resonance),
+        AudioField::Drive(id) => (id, ClipFilterParam::Drive),
+        AudioField::FilterGain(id) => (id, ClipFilterParam::Gain),
+        _ => return None,
+    })
+}
+
+/// The filter a row is aimed at, if it is a block's and the block is there.
+fn block_of(clip: &AudioClipData, field: AudioField) -> Option<&FilterConfig> {
+    clip.filter_block(audio_row_block(field)?)
+        .map(|b| &b.filter)
+}
+
+fn block_of_mut(clip: &mut AudioClipData, field: AudioField) -> Option<&mut FilterConfig> {
+    clip.filter_block_mut(audio_row_block(field)?)
+        .map(|b| &mut b.filter)
+}
 
 /// What kind of control a row gets, and so what a press on it means.
 ///
@@ -156,6 +230,11 @@ pub enum AudioControl {
     Switch,
     /// One of a list, chosen from a drop-down — see [`audio_row_choices`].
     Choice,
+    /// A filter block's header: its parts are pressed, not the row — see
+    /// [`filter_block_parts`].
+    Block,
+    /// Pressed once to do something — *+ New filter*.
+    Button,
 }
 
 /// Which control `field` gets.
@@ -168,7 +247,9 @@ pub fn audio_row_control(field: AudioField) -> AudioControl {
         | AudioField::Loop
         | AudioField::FadeInCurve
         | AudioField::FadeOutCurve
-        | AudioField::FilterShape => AudioControl::Choice,
+        | AudioField::FilterShape(_) => AudioControl::Choice,
+        AudioField::FilterBlock(_) => AudioControl::Block,
+        AudioField::AddFilter => AudioControl::Button,
         // The fades stay sliders: a fade wants long, readable horizontal travel.
         AudioField::FadeIn | AudioField::FadeOut => AudioControl::Slider,
         // The compact tone and level params are knobs, laid out as a labelled
@@ -177,9 +258,10 @@ pub fn audio_row_control(field: AudioField) -> AudioControl {
         | AudioField::Pan
         | AudioField::Pitch
         | AudioField::Speed
-        | AudioField::Cutoff
-        | AudioField::Resonance
-        | AudioField::Drive => AudioControl::Knob,
+        | AudioField::Cutoff(_)
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_)
+        | AudioField::FilterGain(_) => AudioControl::Knob,
     }
 }
 
@@ -197,7 +279,7 @@ pub fn audio_row_choices(field: AudioField) -> Vec<&'static str> {
         AudioField::FadeInCurve | AudioField::FadeOutCurve => {
             FadeCurve::ALL.iter().map(|c| c.label()).collect()
         }
-        AudioField::FilterShape => FilterShape::ALL.iter().map(|c| c.label()).collect(),
+        AudioField::FilterShape(_) => FilterShape::ALL.iter().map(|c| c.label()).collect(),
         _ => Vec::new(),
     }
 }
@@ -212,7 +294,7 @@ pub fn audio_row_chosen(clip: &AudioClipData, field: AudioField) -> Option<usize
         AudioField::Loop => at(&choices, clip.loop_mode.label()),
         AudioField::FadeInCurve => at(&choices, clip.fade_in.curve.label()),
         AudioField::FadeOutCurve => at(&choices, clip.fade_out.curve.label()),
-        AudioField::FilterShape => at(&choices, clip.filter.shape.label()),
+        AudioField::FilterShape(_) => at(&choices, block_of(clip, field)?.shape.label()),
         _ => None,
     }
 }
@@ -244,9 +326,11 @@ pub fn choose_audio_row(clip: &mut AudioClipData, field: AudioField, index: usiz
                 clip.fade_out.curve = *v;
             }
         }
-        AudioField::FilterShape => {
-            if let Some(v) = FilterShape::ALL.get(index) {
-                clip.filter.shape = *v;
+        AudioField::FilterShape(_) => {
+            if let (Some(v), Some(filter)) =
+                (FilterShape::ALL.get(index), block_of_mut(clip, field))
+            {
+                filter.shape = *v;
             }
         }
         _ => {}
@@ -316,13 +400,15 @@ pub fn audio_row_fraction(clip: &AudioClipData, field: AudioField) -> Option<f32
             };
             (fade.frames as f32 / longest as f32).clamp(0.0, 1.0).sqrt()
         }
-        AudioField::Cutoff => log(
-            f64::from(clip.filter.cutoff_hz),
-            f64::from(MIN_FILTER_HZ),
-            f64::from(MAX_FILTER_HZ),
-        ),
-        AudioField::Resonance => clip.filter.resonance.clamp(0.0, 1.0),
-        AudioField::Drive => clip.filter.drive.clamp(0.0, 1.0),
+        // A block's knobs travel the way a lane on them does — one table,
+        // `ClipFilterParam`, for the window, the lane and the player.
+        AudioField::Cutoff(_)
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_)
+        | AudioField::FilterGain(_) => {
+            let (_, param) = audio_row_filter_param(field)?;
+            param.get(block_of(clip, field)?)
+        }
         _ => return None,
     })
 }
@@ -370,11 +456,24 @@ pub fn set_audio_row_fraction(clip: &mut AudioClipData, field: AudioField, t: f3
             };
             fade.frames = frames.clamp(0, longest);
         }
-        AudioField::Cutoff => {
-            clip.filter.cutoff_hz = log(f64::from(MIN_FILTER_HZ), f64::from(MAX_FILTER_HZ)) as f32;
+        AudioField::Cutoff(_)
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_)
+        | AudioField::FilterGain(_) => {
+            let Some((_, param)) = audio_row_filter_param(field) else {
+                return;
+            };
+            // The same detents the old single filter had, and the gain's
+            // at nothing done, in the middle.
+            let t = match param {
+                ClipFilterParam::Cutoff => t,
+                ClipFilterParam::Resonance | ClipFilterParam::Drive => detent(t, 0.0, 0.02),
+                ClipFilterParam::Gain => detent(t, 0.5, 0.015),
+            };
+            if let Some(filter) = block_of_mut(clip, field) {
+                param.set(filter, t);
+            }
         }
-        AudioField::Resonance => clip.filter.resonance = detent(t, 0.0, 0.02),
-        AudioField::Drive => clip.filter.drive = detent(t, 0.0, 0.02),
         _ => {}
     }
 }
@@ -387,17 +486,21 @@ pub fn set_audio_row_fraction(clip: &mut AudioClipData, field: AudioField, t: f3
 /// boosted twenty look like the same kind of thing done by different amounts,
 /// which is the one fact a level control has to get across.
 pub fn audio_row_neutral(field: AudioField) -> Option<f32> {
-    let mut clip = identity();
+    let clip = identity();
     Some(match field {
         AudioField::Gain | AudioField::Pan | AudioField::Pitch | AudioField::Speed => {
             audio_row_fraction(&clip, field)?
         }
         // Wide open does nothing, and that is the top of the track.
-        AudioField::Cutoff => {
-            clip.filter.cutoff_hz = MAX_FILTER_HZ;
-            audio_row_fraction(&clip, field)?
-        }
-        AudioField::FadeIn | AudioField::FadeOut | AudioField::Resonance | AudioField::Drive => 0.0,
+        AudioField::Cutoff(_) => ClipFilterParam::Cutoff.get(&FilterConfig {
+            cutoff_hz: MAX_FILTER_HZ,
+            ..FilterConfig::default()
+        }),
+        AudioField::FilterGain(_) => 0.5,
+        AudioField::FadeIn
+        | AudioField::FadeOut
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_) => 0.0,
         _ => return None,
     })
 }
@@ -434,7 +537,31 @@ pub const MIN_CLIP_PITCH: f32 = -48.0;
 pub const MAX_CLIP_PITCH: f32 = 48.0;
 
 /// The name in the row's left-hand column.
-pub fn audio_row_label(field: AudioField) -> &'static str {
+///
+/// A filter block's header is named by its id here, which is its place only
+/// until the stack is reordered — the window names it by its place, through
+/// [`audio_row_caption`].
+pub fn audio_row_label(field: AudioField) -> Cow<'static, str> {
+    match field {
+        AudioField::FilterBlock(id) => Cow::Owned(format!("Filter {}", id + 1)),
+        other => Cow::Borrowed(audio_row_word(other)),
+    }
+}
+
+/// What the window writes for `field` on `clip`: [`audio_row_label`], with
+/// a block's header named by where it is in the stack — *Filter 1* is the
+/// one on top, whichever was added first.
+pub fn audio_row_caption(clip: &AudioClipData, field: AudioField) -> Cow<'static, str> {
+    match field {
+        AudioField::FilterBlock(id) => match clip.filter_number(id) {
+            Some(n) => Cow::Owned(format!("Filter {n}")),
+            None => audio_row_label(field),
+        },
+        other => audio_row_label(other),
+    }
+}
+
+fn audio_row_word(field: AudioField) -> &'static str {
     match field {
         AudioField::Heading(title) => title,
         // "Boost" rather than "Gain", because that is the word that was used
@@ -452,10 +579,13 @@ pub fn audio_row_label(field: AudioField) -> &'static str {
         AudioField::FadeInCurve => "In shape",
         AudioField::FadeOut => "Fade out",
         AudioField::FadeOutCurve => "Out shape",
-        AudioField::FilterShape => "Shape",
-        AudioField::Cutoff => "Cutoff",
-        AudioField::Resonance => "Resonance",
-        AudioField::Drive => "Drive",
+        AudioField::FilterBlock(_) => "Filter",
+        AudioField::FilterShape(_) => "Shape",
+        AudioField::Cutoff(_) => "Cutoff",
+        AudioField::Resonance(_) => "Resonance",
+        AudioField::Drive(_) => "Drive",
+        AudioField::FilterGain(_) => "Gain",
+        AudioField::AddFilter => "+ New filter",
     }
 }
 
@@ -478,10 +608,15 @@ pub fn audio_row_tip(field: AudioField) -> Option<&'static str> {
         AudioField::FadeInCurve => "The shape it arrives with",
         AudioField::FadeOut => "How long it takes to leave",
         AudioField::FadeOutCurve => "The shape it leaves with",
-        AudioField::FilterShape => "Which way the filter cuts",
-        AudioField::Cutoff => "Where the filter sits. Wide open does nothing",
-        AudioField::Resonance => "How much it sings at the corner",
-        AudioField::Drive => "Harmonics into the filter, before it cuts",
+        AudioField::FilterBlock(_) => {
+            "Drag the grip to reorder. The switch bypasses it; the bin removes it"
+        }
+        AudioField::FilterShape(_) => "Which way the filter cuts",
+        AudioField::Cutoff(_) => "Where the filter sits. Wide open does nothing",
+        AudioField::Resonance(_) => "How much it sings at the corner",
+        AudioField::Drive(_) => "Harmonics into the filter, before it cuts",
+        AudioField::FilterGain(_) => "A cut or a boost after it",
+        AudioField::AddFilter => "Another filter, after the last. They run top to bottom",
     })
 }
 
@@ -533,16 +668,31 @@ pub fn audio_row_value_at(
         AudioField::FadeInCurve => clip.fade_in.curve.label().to_string(),
         AudioField::FadeOut => ms(clip.fade_out.frames),
         AudioField::FadeOutCurve => clip.fade_out.curve.label().to_string(),
-        AudioField::FilterShape => clip.filter.shape.label().to_string(),
-        AudioField::Cutoff => {
-            if clip.filter.cutoff_hz >= 1000.0 {
-                format!("{:.1} kHz", clip.filter.cutoff_hz / 1000.0)
-            } else {
-                format!("{:.0} Hz", clip.filter.cutoff_hz)
+        AudioField::FilterBlock(_) | AudioField::AddFilter => String::new(),
+        AudioField::FilterShape(_)
+        | AudioField::Cutoff(_)
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_)
+        | AudioField::FilterGain(_) => {
+            // A row for a block that has gone says nothing rather than
+            // something wrong.
+            let Some(filter) = block_of(clip, field) else {
+                return String::new();
+            };
+            match field {
+                AudioField::FilterShape(_) => filter.shape.label().to_string(),
+                AudioField::Cutoff(_) => {
+                    if filter.cutoff_hz >= 1000.0 {
+                        format!("{:.1} kHz", filter.cutoff_hz / 1000.0)
+                    } else {
+                        format!("{:.0} Hz", filter.cutoff_hz)
+                    }
+                }
+                AudioField::Resonance(_) => format!("{:.0}%", filter.resonance * 100.0),
+                AudioField::Drive(_) => format!("{:.0}%", filter.drive * 100.0),
+                _ => format!("{:+.1} dB", filter.output_db),
             }
         }
-        AudioField::Resonance => format!("{:.0}%", clip.filter.resonance * 100.0),
-        AudioField::Drive => format!("{:.0}%", clip.filter.drive * 100.0),
     }
 }
 
@@ -598,7 +748,7 @@ pub fn nudge_audio_row(
     let step = direction.signum();
     let forward = step > 0;
     match field {
-        AudioField::Heading(_) => {}
+        AudioField::Heading(_) | AudioField::FilterBlock(_) | AudioField::AddFilter => {}
         AudioField::Gain => {
             clip.gain_db = (clip.gain_db + step as f32).clamp(MIN_CLIP_GAIN_DB, MAX_CLIP_GAIN_DB);
         }
@@ -651,22 +801,38 @@ pub fn nudge_audio_row(
         AudioField::FadeOutCurve => {
             clip.fade_out.curve = cycle(&FadeCurve::ALL, clip.fade_out.curve, forward);
         }
-        AudioField::FilterShape => {
-            clip.filter.shape = cycle(&FilterShape::ALL, clip.filter.shape, forward);
-        }
-        AudioField::Cutoff => {
-            // By a ratio — a **semitone**, so a filter can be tuned to the
-            // music. Equal steps in hertz are useless: a hundred hertz is a
-            // third of the way up the bass and inaudible at the top.
-            let ratio = if forward { 1.0594631 } else { 1.0 / 1.0594631 };
-            clip.filter.cutoff_hz =
-                (clip.filter.cutoff_hz * ratio).clamp(MIN_FILTER_HZ, MAX_FILTER_HZ);
-        }
-        AudioField::Resonance => {
-            clip.filter.resonance = (clip.filter.resonance + step as f32 * 0.05).clamp(0.0, 1.0);
-        }
-        AudioField::Drive => {
-            clip.filter.drive = (clip.filter.drive + step as f32 * 0.05).clamp(0.0, 1.0);
+        AudioField::FilterShape(_)
+        | AudioField::Cutoff(_)
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_)
+        | AudioField::FilterGain(_) => {
+            let Some(filter) = block_of_mut(clip, field) else {
+                return;
+            };
+            match field {
+                AudioField::FilterShape(_) => {
+                    filter.shape = cycle(&FilterShape::ALL, filter.shape, forward);
+                }
+                AudioField::Cutoff(_) => {
+                    // By a ratio — a **semitone**, so a filter can be tuned
+                    // to the music. Equal steps in hertz are useless: a
+                    // hundred hertz is a third of the way up the bass and
+                    // inaudible at the top.
+                    let ratio = if forward { 1.0594631 } else { 1.0 / 1.0594631 };
+                    filter.cutoff_hz =
+                        (filter.cutoff_hz * ratio).clamp(MIN_FILTER_HZ, MAX_FILTER_HZ);
+                }
+                AudioField::Resonance(_) => {
+                    filter.resonance = (filter.resonance + step as f32 * 0.05).clamp(0.0, 1.0);
+                }
+                AudioField::Drive(_) => {
+                    filter.drive = (filter.drive + step as f32 * 0.05).clamp(0.0, 1.0);
+                }
+                _ => {
+                    let most = fontelle_types::CLIP_FILTER_GAIN_DB;
+                    filter.output_db = (filter.output_db + step as f32).clamp(-most, most);
+                }
+            }
         }
     }
 }
@@ -707,11 +873,17 @@ pub struct AudioEditorLayout {
     /// The clip's own waveform, across the top. A fade you cannot see is a fade
     /// you are aiming blind.
     pub waveform: Rect,
-    /// One rectangle per row, in [`AUDIO_ROWS`] order. A row with no room left
-    /// is an **empty** rectangle, which draws as nothing and hit-tests as
-    /// absent — the list stays the same length either way, so a caller can
-    /// index it.
+    /// One rectangle per row, in the order of the rows it was laid out for.
+    /// A row scrolled out of view, or with no room left, is an **empty**
+    /// rectangle, which draws as nothing and hit-tests as absent — the list
+    /// stays the same length either way, so a caller can index it. One
+    /// half in view is cut to the half that is.
     pub rows: Vec<(AudioField, Rect)>,
+    /// How far the rows can be scrolled: how much taller they are than the
+    /// room under the waveform. Zero when everything fits.
+    pub scroll_max: f32,
+    /// The scroll they were laid out at, clamped to `0..=scroll_max`.
+    pub scroll: f32,
 }
 
 /// How much of the panel the waveform takes, in rows' worth of height.
@@ -726,7 +898,11 @@ const KNOB_CELL_ROWS: f32 = 3.0;
 /// The narrowest a knob cell is allowed to get; the column count falls out of
 /// how many of these fit across the panel (capped, so a wide window does not
 /// spread four knobs into a thin line).
-const KNOB_CELL_MIN_WIDTH: f32 = 96.0;
+///
+/// 88 so a filter block's four knobs share one row in the window's default
+/// width (#63): at 96 they took two, and two blocks ran the window past
+/// the tallest it opens.
+const KNOB_CELL_MIN_WIDTH: f32 = 88.0;
 
 /// The most knob columns, however wide the window is — four reads as a bank,
 /// more reads as a scatter.
@@ -745,7 +921,16 @@ fn knob_columns(inner_width: f32) -> usize {
 /// everything else (headings, sliders, drop-downs, switches) is a full-width
 /// row. A run of knobs is closed — the cursor drops past the grid row — before
 /// a non-knob row is placed, so the two never overlap.
-pub fn audio_editor_layout(body: Rect, metrics: &Metrics, rows: usize) -> AudioEditorLayout {
+///
+/// The rows scroll by `scroll` under a waveform that stays put (#63: a
+/// stack of eight filters is taller than any screen, and the window stops
+/// growing at one).
+pub fn audio_editor_layout(
+    body: Rect,
+    metrics: &Metrics,
+    rows: &[AudioField],
+    scroll: f32,
+) -> AudioEditorLayout {
     let pad = metrics.panel_padding;
     let row_height = metrics.row_height.max(1.0);
     let inner = Rect::new(
@@ -764,10 +949,13 @@ pub fn audio_editor_layout(body: Rect, metrics: &Metrics, rows: usize) -> AudioE
     let cell_w = inner.width / cols as f32;
     let knob_cell_h = row_height * KNOB_CELL_ROWS;
 
-    let mut laid = Vec::with_capacity(rows);
-    let mut y = waveform.bottom() + pad;
+    // Where the rows may be seen: under the waveform, to the bottom.
+    let top = waveform.bottom() + pad;
+    let view = Rect::new(body.x, top, body.width, (body.bottom() - top).max(0.0)).clamped();
+    let mut laid = Vec::with_capacity(rows.len());
+    let mut y = top;
     let mut col = 0usize;
-    for field in AUDIO_ROWS.iter().take(rows).copied() {
+    for field in rows.iter().copied() {
         let rect = if audio_row_control(field) == AudioControl::Knob {
             let x = inner.x + col as f32 * cell_w;
             let cell = Rect::new(
@@ -792,15 +980,34 @@ pub fn audio_editor_layout(body: Rect, metrics: &Metrics, rows: usize) -> AudioE
             y += row_height;
             r
         };
-        // Clipped to the panel rather than dropped, so a control that ran off
-        // the end of a short window is an empty rectangle: it draws as nothing
-        // and hit-tests as absent, and the list keeps its length.
-        laid.push((field, rect.intersection(&body).clamped()));
+        laid.push((field, rect));
+    }
+    if col > 0 {
+        y += knob_cell_h;
+    }
+    let scroll_max = (y + pad - body.bottom()).max(0.0);
+    let scroll = scroll.clamp(0.0, scroll_max);
+    // A row wholly in view is shown; any other is an empty rectangle, so a
+    // control that ran off the end of a short window, or is scrolled part
+    // way under the waveform, draws as nothing and hit-tests as absent, and
+    // the list keeps its length. Hidden rather than cut: a knob cell cut to
+    // a sliver drew a knob a few pixels across. A panel too short for even
+    // one row still cuts it to fit, so it shows something.
+    for (_, rect) in &mut laid {
+        let moved = Rect::new(rect.x, rect.y - scroll, rect.width, rect.height);
+        let seen = moved.intersection(&view).clamped();
+        *rect = if (seen.height - moved.height).abs() < 0.01 || view.height < moved.height {
+            seen
+        } else {
+            Rect::ZERO
+        };
     }
 
     AudioEditorLayout {
         waveform,
         rows: laid,
+        scroll_max,
+        scroll,
     }
 }
 
@@ -809,15 +1016,64 @@ pub fn audio_editor_layout(body: Rect, metrics: &Metrics, rows: usize) -> AudioE
 /// for sizing its window to show all of it (Ty, 2026-12-04: *"with audio
 /// clips you don't see the filter section at all ppl might not even realize
 /// it's there"*).
-pub fn audio_editor_content_height(width: f32, metrics: &Metrics, rows: usize) -> f32 {
+pub fn audio_editor_content_height(width: f32, metrics: &Metrics, rows: &[AudioField]) -> f32 {
     let body = Rect::new(0.0, 0.0, width, 100_000.0);
-    let laid = audio_editor_layout(body, metrics, rows);
+    let laid = audio_editor_layout(body, metrics, rows, 0.0);
     let bottom = laid
         .rows
         .iter()
         .map(|(_, r)| r.bottom())
         .fold(laid.waveform.bottom(), f32::max);
     bottom + metrics.panel_padding
+}
+
+/// The pressable parts of a filter block's header row (#63).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilterBlockParts {
+    /// At the front: pressed and dragged up or down to move the block.
+    pub grip: Rect,
+    /// Where the block's name is written.
+    pub name: Rect,
+    /// A switch: on is heard, off is bypassed.
+    pub bypass: Rect,
+    /// At the end: takes the block out.
+    pub remove: Rect,
+}
+
+/// Where a block header's parts sit inside its `row`.
+pub fn filter_block_parts(row: Rect, metrics: &Metrics) -> FilterBlockParts {
+    if row.is_empty() {
+        return FilterBlockParts {
+            grip: Rect::ZERO,
+            name: Rect::ZERO,
+            bypass: Rect::ZERO,
+            remove: Rect::ZERO,
+        };
+    }
+    let pad = metrics.panel_padding.min(row.width / 8.0).max(1.0);
+    let side = row.height;
+    let grip = Rect::new(row.x, row.y, side.min(row.width / 4.0), row.height);
+    let remove = Rect::new(row.right() - side, row.y, side, row.height).intersection(&row);
+    let switch_w = (side * 1.8).min(row.width / 4.0);
+    let inset = (row.height * 0.18).min(4.0);
+    let bypass = Rect::new(
+        remove.x - pad - switch_w,
+        row.y + inset,
+        switch_w,
+        (row.height - inset * 2.0).max(0.0),
+    );
+    let name = Rect::new(
+        grip.right(),
+        row.y,
+        (bypass.x - pad - grip.right()).max(0.0),
+        row.height,
+    );
+    FilterBlockParts {
+        grip: grip.clamped(),
+        name: name.clamped(),
+        bypass: bypass.intersection(&row).clamped(),
+        remove: remove.clamped(),
+    }
 }
 
 /// The knob's own circle inside a knob `cell` — a square near the top, with the
@@ -983,10 +1239,24 @@ pub fn copy_audio_field(field: AudioField, from: &AudioClipData, to: &mut AudioC
             to.fade_out.curve = from.fade_out.curve;
             to.fade_out.tension = from.fade_out.tension;
         }
-        AudioField::FilterShape => to.filter.shape = from.filter.shape,
-        AudioField::Cutoff => to.filter.cutoff_hz = from.filter.cutoff_hz,
-        AudioField::Resonance => to.filter.resonance = from.filter.resonance,
-        AudioField::Drive => to.filter.drive = from.filter.drive,
+        // **The whole stack** (#63's multi-select question). A block on one
+        // clip has no counterpart on another — a different number of
+        // blocks, in another order, with ids of its own — so "this knob, on
+        // the others" names nothing. What the panel shows is what every
+        // selected clip ends up with, the rule the switches follow.
+        AudioField::FilterBlock(_)
+        | AudioField::FilterShape(_)
+        | AudioField::Cutoff(_)
+        | AudioField::Resonance(_)
+        | AudioField::Drive(_)
+        | AudioField::FilterGain(_)
+        | AudioField::AddFilter => {
+            to.filters = from.filters.clone();
+            // The ids come too, so a knob moved again lands on the same
+            // blocks rather than churning new ones; and the next new block
+            // is past every id either clip has used.
+            to.next_filter = to.next_filter.max(from.next_filter);
+        }
     }
 }
 
@@ -1007,4 +1277,103 @@ pub fn audio_analyze_button(header: Rect) -> Rect {
         WIDTH,
         height,
     )
+}
+
+/// Sets `field` on `clip` from what somebody typed into its *Type value…*
+/// prompt — written the way the row reads out ("-6 dB", "500 Hz", "1.2k",
+/// "30% left", "250 ms") or as a bare number in the row's own unit. Says
+/// whether it was a value the row takes; on `false` the clip is untouched.
+///
+/// Board report #58 asked for every knob to take a typed value, and the
+/// clip window's had been missed.
+pub fn set_audio_row_from_text(clip: &mut AudioClipData, field: AudioField, text: &str) -> bool {
+    let text = text.trim();
+    let lower = text.to_lowercase();
+    // A pan as it reads: "centre", "30% left", "30L", or -100..100.
+    if field == AudioField::Pan {
+        if matches!(lower.as_str(), "c" | "centre" | "center") {
+            clip.pan = 0.0;
+            return true;
+        }
+        let (number, side) = if let Some(n) = lower.strip_suffix("left") {
+            (n, -1.0)
+        } else if let Some(n) = lower.strip_suffix("right") {
+            (n, 1.0)
+        } else {
+            (lower.as_str(), 1.0)
+        };
+        let Some(t) = super::parse_typed(number) else {
+            return false;
+        };
+        let percent = match t.unit.as_str() {
+            "l" => -t.value,
+            "r" | "" => t.value * side,
+            "%" => t.value * 100.0 * side,
+            _ => return false,
+        };
+        clip.pan = (percent / 100.0).clamp(-1.0, 1.0);
+        return true;
+    }
+    let Some(t) = super::parse_typed(text) else {
+        return false;
+    };
+    let unit = t.unit.as_str();
+    let v = t.value;
+    if !v.is_finite() {
+        return false;
+    }
+    match field {
+        AudioField::Gain if matches!(unit, "" | "db") => {
+            clip.gain_db = v.clamp(MIN_CLIP_GAIN_DB, MAX_CLIP_GAIN_DB);
+        }
+        AudioField::Pitch if matches!(unit, "" | "st") => {
+            clip.pitch_semitones = v.clamp(MIN_CLIP_PITCH, MAX_CLIP_PITCH);
+        }
+        AudioField::Speed if matches!(unit, "" | "%" | "x") => {
+            // "150" and "150%" are the read-out's; "1.5x" is a ratio.
+            let ratio = match unit {
+                "" => v / 100.0,
+                _ => v,
+            };
+            clip.speed = f64::from(ratio).clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED);
+        }
+        AudioField::FadeIn | AudioField::FadeOut if matches!(unit, "" | "ms" | "s") => {
+            let seconds = if unit == "s" { v } else { v / 1000.0 };
+            let frames =
+                (f64::from(seconds.max(0.0)) * f64::from(clip.sample_rate)).round() as Sample;
+            let longest = clip.source_frames().max(0);
+            let fade = if field == AudioField::FadeIn {
+                &mut clip.fade_in
+            } else {
+                &mut clip.fade_out
+            };
+            fade.frames = frames.clamp(0, longest);
+        }
+        AudioField::Cutoff(_) if matches!(unit, "" | "hz") => {
+            let Some(filter) = block_of_mut(clip, field) else {
+                return false;
+            };
+            filter.cutoff_hz = v.clamp(MIN_FILTER_HZ, MAX_FILTER_HZ);
+        }
+        AudioField::Resonance(_) | AudioField::Drive(_) if matches!(unit, "" | "%") => {
+            let share = if unit == "%" { v } else { v / 100.0 };
+            let Some(filter) = block_of_mut(clip, field) else {
+                return false;
+            };
+            if matches!(field, AudioField::Resonance(_)) {
+                filter.resonance = share.clamp(0.0, 1.0);
+            } else {
+                filter.drive = share.clamp(0.0, 1.0);
+            }
+        }
+        AudioField::FilterGain(_) if matches!(unit, "" | "db") => {
+            let most = fontelle_types::CLIP_FILTER_GAIN_DB;
+            let Some(filter) = block_of_mut(clip, field) else {
+                return false;
+            };
+            filter.output_db = v.clamp(-most, most);
+        }
+        _ => return false,
+    }
+    true
 }

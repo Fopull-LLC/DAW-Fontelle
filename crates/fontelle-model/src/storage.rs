@@ -28,7 +28,13 @@ use crate::project::{Project, ProjectMeta};
 /// (lanes, each backend's lanes, settings and state). Both defaulted, so
 /// the step from 2 is empty, and a song that uses neither is still written
 /// as 2 (or 1).
-pub const PROJECT_FORMAT_VERSION: u32 = 3;
+///
+/// **4** (2026-12-05, board report #63): an audio clip's filters are a stack,
+/// `AudioClipData::filters`, where there was one `filter` on every clip. The
+/// step from 3 moves a filter that did something into the first block and
+/// drops one that was wide open; a song with no stack is still written as
+/// 3 (or lower).
+pub const PROJECT_FORMAT_VERSION: u32 = 4;
 
 /// The document inside a bundle.
 pub const PROJECT_FILE: &str = "project.json";
@@ -244,12 +250,55 @@ fn migrate(mut json: serde_json::Value, from: u32) -> Result<serde_json::Value, 
         json["meta"]["format_version"] = serde_json::json!(3);
         version = 3;
     }
+    if version == 3 {
+        single_filters_to_stacks(&mut json);
+        json["meta"]["format_version"] = serde_json::json!(4);
+        version = 4;
+    }
     if version != PROJECT_FORMAT_VERSION {
         return Err(StorageError::Format(format!(
             "no migration from project format version {from} to {PROJECT_FORMAT_VERSION}"
         )));
     }
     Ok(json)
+}
+
+/// Format 3 to 4: every audio clip's single `filter` becomes the first block
+/// of its stack if it did anything, and goes if it did not — so nothing a
+/// song plays sounds different, and a clip that never had its filter touched
+/// opens with its section empty, as a new clip does.
+///
+/// Walked over the whole document rather than by path, because audio clip
+/// data lives on clips and on prefabs and an `Audio` source looks the same
+/// in both.
+fn single_filters_to_stacks(json: &mut serde_json::Value) {
+    match json {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(audio)) = map.get_mut("Audio")
+                && audio.contains_key("asset")
+                && let Some(single) = audio.remove("filter")
+            {
+                let config: Option<fontelle_types::FilterConfig> =
+                    serde_json::from_value(single).ok();
+                if let Some(filter) = config.filter(fontelle_types::filter_does_something) {
+                    audio.insert(
+                        "filters".into(),
+                        serde_json::json!([{ "id": 0, "filter": filter, "bypass": false }]),
+                    );
+                    audio.insert("next_filter".into(), serde_json::json!(1));
+                }
+            }
+            for value in map.values_mut() {
+                single_filters_to_stacks(value);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                single_filters_to_stacks(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Format 0 to 1: the ids a song needs before two machines can share it

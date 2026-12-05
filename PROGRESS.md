@@ -107,6 +107,33 @@ fighting the program."*
   opens every knob-grid effect, the audio window, DisgustingBeat, the pad
   and Flopsynth, and checks nothing is cut off (`Windowless::editor_overflow`).
   Seen on `:99`: Reverb's 720×420 window grew to DisgustingBeat's 1180×760.
+- **#63, a clip's filters are a stack** (2026-12-05, Ty: *"shows the
+  filter section empty at the start, with a + new filter button … you
+  should be able to reorder the filters too"*). `AudioClipData::filters`
+  is a list of `ClipFilterBlock { id, filter, bypass }`, at most
+  `MAX_CLIP_FILTERS` (8). Blocks are named by an id that a reorder keeps
+  and a removal never hands out again, so a lane stays on its block. The
+  window's Filters section starts empty with *+ New filter* (a low-pass
+  at 2 kHz, so the first thing heard is the filter). Each block has a
+  header row (grip, name by place, bypass switch, bin), a Shape row, and
+  Cutoff / Resonance / Drive / Gain knobs. Drag the header to reorder;
+  adding, removing, bypassing and moving are each one undo. A new block is
+  scrolled into view, and past 900 pt the window stops growing and its
+  rows scroll under the waveform. Every block knob has *Automate*
+  (`clip:<id>/filter<block>/<cutoff|resonance|drive|gain>`,
+  `ParamTarget::ClipFilter`, compiled as `AudioPlacement::filter_curves`
+  and read every 32 frames). Every knob in the clip window now has *Type
+  value…*, which #58 had missed there. The engine chains the blocks top
+  to bottom, each with its own state, with pool slots keyed by (clip,
+  block id). **Format 4:** a format-3 clip's single filter becomes the
+  first block if it did anything, and is dropped if it was wide open.
+  **Multi-select:** any filter change copies the open clip's whole stack
+  to the other selected clips. A block on one clip has no counterpart on
+  another, so "this knob, on the others" names nothing. Knob cells are
+  now at least 88 pt wide, so a block's four knobs share a row. Tests:
+  `fontelle-types/tests/clip_filters.rs`, `fontelle-app/tests/clip_filter_stack.rs`,
+  and additions to the engine, sequencer, model and UI `audio_clips` /
+  `audio_editor` tests. Seen on `:99`.
 - **#61** knobs under automation move as the song plays.
 - **#62** a seek during playback fades the old place out before the new one
   comes in (`tests/declick.rs`).

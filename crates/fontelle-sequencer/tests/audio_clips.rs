@@ -522,3 +522,50 @@ fn a_loop_over_a_tempo_change_comes_round_on_every_bar() {
         }
     }
 }
+
+// --- a lane on one of a clip's filters (#63) ----------------------------------
+
+#[test]
+fn a_lane_on_a_filter_blocks_cutoff_rides_along_for_that_block() {
+    let mut r = rig();
+    let mut data = AudioClipData::whole(an_asset(), 96_000, 48_000);
+    let _first = data.add_filter().unwrap();
+    let second = data.add_filter().unwrap();
+    let clip = r.place(0, PPQN * 4, data);
+    automate(
+        &mut r,
+        fontelle_types::ParamTarget::ClipFilter {
+            clip,
+            block: second,
+            param: fontelle_types::ClipFilterParam::Cutoff,
+        },
+        &[(0, 0.0), (PPQN * 4, 1.0)],
+    );
+    let placed = &r.compile().audio[0];
+    assert_eq!(placed.filter_curves.len(), 1, "{:?}", placed.filter_curves);
+    let curve = &placed.filter_curves[0];
+    assert_eq!(curve.block, second);
+    assert_eq!(curve.param, fontelle_types::ClipFilterParam::Cutoff);
+    let first = curve.points.first().unwrap().1;
+    let last = curve.points.last().unwrap().1;
+    assert!(first < 0.05 && last > 0.95, "{first} .. {last}");
+}
+
+#[test]
+fn a_filter_lane_address_reads_back() {
+    let mut keys: slotmap::SlotMap<fontelle_types::ClipId, ()> = slotmap::SlotMap::with_key();
+    let clip = keys.insert(());
+    for param in fontelle_types::ClipFilterParam::ALL {
+        let target = fontelle_types::ParamTarget::ClipFilter {
+            clip,
+            block: 7,
+            param,
+        };
+        assert_eq!(
+            fontelle_types::ParamTarget::parse(&target.address()),
+            Some(target.clone()),
+            "{}",
+            target.address().as_str()
+        );
+    }
+}

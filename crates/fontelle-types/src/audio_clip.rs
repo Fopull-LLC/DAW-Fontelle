@@ -317,11 +317,22 @@ pub struct AudioClipData {
     pub reverse: bool,
     pub fade_in: Fade,
     pub fade_out: Fade,
-    /// Per-clip, so *"make this one clip darker"* costs nothing (§15.1). The
-    /// same [`FilterConfig`] the mixer's filter insert uses, so it is the same
-    /// sound, the same knobs and the same code — *"the cutoff or resonance"*
-    /// with the rest of a synthesiser filter behind them.
-    pub filter: FilterConfig,
+    /// The clip's filters, run in order, top to bottom — empty to start
+    /// (board report #63, Ty, 2026-12-05: *"this lets you easily do basic
+    /// eqing without needing it on a track with an eq or filter you can
+    /// easily just tweak your clips"*). Each block is the same
+    /// [`FilterConfig`] the mixer's filter insert uses, so it is the same
+    /// sound, the same knobs and the same code.
+    ///
+    /// Was one `filter`, always there; a format-3 song's is moved into the
+    /// first block when it opens (`fontelle_model::storage`), and a song
+    /// using a stack is written as format 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<ClipFilterBlock>,
+    /// The id the next block is given. Never reused, so a lane aimed at a
+    /// removed block does not wake up on a new one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_filter: u32,
     /// Bring the loudest sample up to full scale. A *display* of intent rather
     /// than a destructive pass: the player scales, the file does not change.
     pub normalize: bool,
@@ -394,7 +405,8 @@ impl AudioClipData {
             reverse: false,
             fade_in: Fade::NONE,
             fade_out: Fade::NONE,
-            filter: FilterConfig::new(),
+            filters: Vec::new(),
+            next_filter: 0,
             normalize: false,
             loop_mode: ClipLoopMode::Once,
             stretch: ClipStretch::Off,
@@ -652,7 +664,7 @@ impl AudioClipData {
         gain as f32
     }
 
-    /// Whether the clip's filter would do anything at all.
+    /// Whether any of the clip's filters would do anything at all.
     ///
     /// A fresh [`FilterConfig`] is a wire — a 24 dB low-pass wide open, no
     /// resonance, no drive, nothing moving it — and running an SVF per sample
@@ -660,19 +672,198 @@ impl AudioClipData {
     /// project would pay. This is the question the player asks before it
     /// bothers.
     pub fn filter_engaged(&self) -> bool {
-        let f = &self.filter;
-        f.mix > 0.0
-            && (f.cutoff_hz < crate::MAX_FILTER_HZ
-                || f.resonance > 0.0
-                || f.drive > 0.0
-                || f.env_amount != 0.0
-                || f.lfo_amount > 0.0
-                || f.output_db != 0.0)
+        self.engaged_filters().next().is_some()
+    }
+
+    /// The blocks that do something, in order: not bypassed, and not a wire.
+    pub fn engaged_filters(&self) -> impl Iterator<Item = &ClipFilterBlock> {
+        self.filters
+            .iter()
+            .filter(|b| !b.bypass && filter_does_something(&b.filter))
+    }
+
+    /// Adds a block after the last, and says its id — `None` when the stack
+    /// already holds [`MAX_CLIP_FILTERS`].
+    ///
+    /// A low-pass part-way down, so the first thing heard is the filter: a
+    /// block that opened as a wire would read as one that does not work.
+    pub fn add_filter(&mut self) -> Option<u32> {
+        if self.filters.len() >= MAX_CLIP_FILTERS {
+            return None;
+        }
+        let id = self
+            .next_filter
+            .max(self.filters.iter().map(|b| b.id + 1).max().unwrap_or(0));
+        self.next_filter = id + 1;
+        let mut filter = FilterConfig::new();
+        filter.cutoff_hz = NEW_FILTER_CUTOFF_HZ;
+        self.filters.push(ClipFilterBlock {
+            id,
+            filter,
+            bypass: false,
+        });
+        Some(id)
+    }
+
+    /// Takes block `id` away. Whether there was one.
+    pub fn remove_filter(&mut self, id: u32) -> bool {
+        let before = self.filters.len();
+        self.filters.retain(|b| b.id != id);
+        self.filters.len() != before
+    }
+
+    /// Moves block `id` to place `to` in the stack — past the end is last.
+    pub fn move_filter(&mut self, id: u32, to: usize) {
+        let Some(at) = self.filters.iter().position(|b| b.id == id) else {
+            return;
+        };
+        let block = self.filters.remove(at);
+        let to = to.min(self.filters.len());
+        self.filters.insert(to, block);
+    }
+
+    pub fn filter_block(&self, id: u32) -> Option<&ClipFilterBlock> {
+        self.filters.iter().find(|b| b.id == id)
+    }
+
+    pub fn filter_block_mut(&mut self, id: u32) -> Option<&mut ClipFilterBlock> {
+        self.filters.iter_mut().find(|b| b.id == id)
+    }
+
+    /// Where block `id` is in the stack, counting from one — what its header
+    /// calls it.
+    pub fn filter_number(&self, id: u32) -> Option<usize> {
+        self.filters.iter().position(|b| b.id == id).map(|i| i + 1)
     }
 
     /// The boost as a multiplier.
     pub fn gain(&self) -> f32 {
         10f32.powf(self.gain_db.clamp(MIN_CLIP_GAIN_DB, MAX_CLIP_GAIN_DB) / 20.0)
+    }
+}
+
+/// The most filters one clip holds (board report #63). Eight is more EQ
+/// than a clip wants, and a ceiling keeps the player's state for them a
+/// fixed size on the audio thread.
+pub const MAX_CLIP_FILTERS: usize = 8;
+
+/// Where a new block's cutoff opens.
+pub const NEW_FILTER_CUTOFF_HZ: f32 = 2_000.0;
+
+/// The most a block's gain lifts or cuts, in dB, either way.
+pub const CLIP_FILTER_GAIN_DB: f32 = 24.0;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Whether one filter would change what passes through it.
+pub fn filter_does_something(f: &FilterConfig) -> bool {
+    f.mix > 0.0
+        && (f.cutoff_hz < crate::MAX_FILTER_HZ
+            || f.resonance > 0.0
+            || f.drive > 0.0
+            || f.env_amount != 0.0
+            || f.lfo_amount > 0.0
+            || f.output_db != 0.0)
+}
+
+/// One filter in a clip's stack (board report #63).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClipFilterBlock {
+    /// The clip's own name for it: what a lane on one of its knobs is aimed
+    /// at, and what the player keeps its state by, so a reorder moves the
+    /// block and its ringing together.
+    pub id: u32,
+    pub filter: FilterConfig,
+    /// Off for now, kept: the sound passes it untouched.
+    #[serde(default)]
+    pub bypass: bool,
+}
+
+/// A knob on a clip's filter block that a lane can move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ClipFilterParam {
+    Cutoff,
+    Resonance,
+    Drive,
+    /// The block's output, a cut or a boost — and on a Peak, with the
+    /// resonance, how far the corner is lifted.
+    Gain,
+}
+
+impl ClipFilterParam {
+    pub const ALL: [Self; 4] = [Self::Cutoff, Self::Resonance, Self::Drive, Self::Gain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cutoff => "Cutoff",
+            Self::Resonance => "Resonance",
+            Self::Drive => "Drive",
+            Self::Gain => "Gain",
+        }
+    }
+
+    /// Its word in an automation address: `clip:<id>/filter<block>/<key>`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cutoff => "cutoff",
+            Self::Resonance => "resonance",
+            Self::Drive => "drive",
+            Self::Gain => "gain",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    /// Where the knob sits on its travel, 0..=1. The cutoff runs by ratio,
+    /// as every cutoff knob here does; the gain from a cut to a boost with
+    /// nothing done in the middle.
+    pub fn get(self, f: &FilterConfig) -> f32 {
+        match self {
+            Self::Cutoff => {
+                let (lo, hi) = (crate::MIN_FILTER_HZ, crate::MAX_FILTER_HZ);
+                ((f.cutoff_hz.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0)
+            }
+            Self::Resonance => f.resonance.clamp(0.0, 1.0),
+            Self::Drive => f.drive.clamp(0.0, 1.0),
+            Self::Gain => {
+                ((f.output_db + CLIP_FILTER_GAIN_DB) / (2.0 * CLIP_FILTER_GAIN_DB)).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// The other way: sets the knob to `t` of its travel.
+    pub fn set(self, f: &mut FilterConfig, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Cutoff => {
+                let (lo, hi) = (crate::MIN_FILTER_HZ, crate::MAX_FILTER_HZ);
+                f.cutoff_hz = lo * (hi / lo).powf(t);
+            }
+            Self::Resonance => f.resonance = t,
+            Self::Drive => f.drive = t,
+            Self::Gain => f.output_db = -CLIP_FILTER_GAIN_DB + t * 2.0 * CLIP_FILTER_GAIN_DB,
+        }
+    }
+}
+
+/// A lane on one knob of one of a clip's filter blocks, compiled: `(song
+/// sample, travel 0..=1)` points, read between in a straight line and held
+/// past the ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipFilterCurve {
+    pub block: u32,
+    pub param: ClipFilterParam,
+    pub points: Vec<(Sample, f32)>,
+}
+
+impl ClipFilterCurve {
+    /// Its travel at song sample `at`.
+    pub fn at(&self, at: Sample) -> Option<f32> {
+        curve_at(&self.points, at)
     }
 }
 
@@ -753,6 +944,8 @@ pub struct AudioPlacement {
     pub gain_curve: Vec<(Sample, f32)>,
     /// The same for its pan, -1 (left) to 1 (right).
     pub pan_curve: Vec<(Sample, f32)>,
+    /// Lanes on its filter blocks' knobs (board report #63).
+    pub filter_curves: Vec<ClipFilterCurve>,
     pub data: AudioClipData,
 }
 

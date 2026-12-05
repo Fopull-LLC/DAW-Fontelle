@@ -37,6 +37,7 @@ fn a_placement(start: i64, length: i64) -> AudioPlacement {
         warp: Vec::new(),
         gain_curve: Vec::new(),
         pan_curve: Vec::new(),
+        filter_curves: Vec::new(),
         beats: Vec::new(),
         data: AudioClipData::whole(asset, length, 48_000),
     }

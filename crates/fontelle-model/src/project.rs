@@ -422,7 +422,17 @@ impl Project {
         // The instrument panel's settings are expression too: a format-2
         // build would open the song and sing it without them.
         let styled = self.channels.values().any(|c| !c.vocal_style.is_default());
-        if expression || styled || !self.frozen.is_empty() {
+        // A clip's filter stack (board report #63): a format-3 build would
+        // open the song and play every clip unfiltered.
+        let stacked = self
+            .clips
+            .values()
+            .map(|c| &c.source)
+            .chain(self.prefabs.values().map(|p| &p.source))
+            .any(|source| matches!(source, crate::ClipSource::Audio(d) if !d.filters.is_empty()));
+        if stacked {
+            4
+        } else if expression || styled || !self.frozen.is_empty() {
             3
         } else if sings || words {
             2

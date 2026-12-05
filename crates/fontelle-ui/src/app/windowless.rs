@@ -537,6 +537,32 @@ impl Windowless {
         self.settle();
     }
 
+    /// A left press at `from` in the audio clip editor, dragged to `to` in
+    /// eight steps and let go there.
+    pub fn drag_audio_window(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let kind = EditorKind::AudioClip;
+        self.app.editor_pointer_moved(kind, from.0, from.1);
+        self.app.editor_pressed(kind, MouseButton::Left);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            self.app.editor_pointer_moved(
+                kind,
+                from.0 + (to.0 - from.0) * t,
+                from.1 + (to.1 - from.1) * t,
+            );
+        }
+        self.app.editor_released(kind);
+        self.settle();
+    }
+
+    /// The wheel turned `dy` notches (up positive) over `(x, y)` in the
+    /// audio clip editor.
+    pub fn wheel_audio_window(&mut self, x: f32, y: f32, dy: f32) {
+        self.app.editor_pointer_moved(EditorKind::AudioClip, x, y);
+        self.app.editor_wheel(EditorKind::AudioClip, x, y, 0.0, dy);
+        self.settle();
+    }
+
     /// A right click at `(x, y)` in the audio clip editor.
     pub fn right_click_audio_window(&mut self, x: f32, y: f32) {
         self.app.editor_pointer_moved(EditorKind::AudioClip, x, y);

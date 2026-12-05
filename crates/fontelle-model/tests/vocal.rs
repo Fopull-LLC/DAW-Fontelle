@@ -143,7 +143,7 @@ fn a_vocal_song_saves_and_opens_with_its_singer_and_words() {
 /// instead of failing on whichever field it met first.
 #[test]
 fn a_vocal_song_is_stamped_with_the_format_that_has_voices() {
-    assert_eq!(PROJECT_FORMAT_VERSION, 3);
+    const { assert!(PROJECT_FORMAT_VERSION >= 3) };
     let f = fixture(true);
     assert_eq!(f.project.format_needed(), 2);
     let dir = scratch("stamp");

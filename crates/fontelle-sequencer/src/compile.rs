@@ -303,6 +303,37 @@ pub fn compile_with(
                     data.pan,
                     |v| (v as f32 * 2.0 - 1.0).clamp(-1.0, 1.0),
                 ),
+                // Each block's knobs as their own lanes (board report #63),
+                // kept in travel (0..1): the player turns travel into the
+                // knob's value through the same `ClipFilterParam::set` the
+                // window uses, so a lane and a drag can never disagree.
+                filter_curves: data
+                    .filters
+                    .iter()
+                    .flat_map(|block| {
+                        fontelle_types::ClipFilterParam::ALL
+                            .into_iter()
+                            .filter_map(|param| {
+                                let points = clip_curve(
+                                    project,
+                                    &tempo,
+                                    clip,
+                                    ParamTarget::ClipFilter {
+                                        clip: clip_id,
+                                        block: block.id,
+                                        param,
+                                    },
+                                    param.get(&block.filter),
+                                    |v| v.clamp(0.0, 1.0) as f32,
+                                );
+                                (!points.is_empty()).then_some(fontelle_types::ClipFilterCurve {
+                                    block: block.id,
+                                    param,
+                                    points,
+                                })
+                            })
+                    })
+                    .collect(),
                 data: data.clone(),
             });
             continue;

@@ -2275,10 +2275,14 @@ pub const SEND_MIN_DB: f32 = -60.0;
 /// more filtered clips **sounding at once** than the pool holds runs the
 /// surplus dry rather than allocating, which is INVARIANT 1: a wrong tone for a
 /// block is recoverable and an allocation on the audio thread is not.
+///
+/// Since board report #63 a clip's filters are a stack, so a slot is claimed
+/// by a clip **and a block id** — the id, not the place in the stack, so a
+/// reorder carries each block's ringing with it.
 pub struct AudioClipNode {
     store: std::sync::Arc<fontelle_core::AudioStore>,
-    /// One per pool slot, each remembering which clip last used it.
-    filters: Vec<(Option<fontelle_types::ClipId>, fontelle_fx::Filter)>,
+    /// One per pool slot, each remembering which clip's block last used it.
+    filters: Vec<(Option<FilterOwner>, fontelle_fx::Filter)>,
     /// Where a shifted clip's grains were last lined up — one per pool slot,
     /// claimed like the filters. See [`GrainMemo`].
     grains: Vec<(Option<fontelle_types::ClipId>, GrainMemo)>,
@@ -2294,6 +2298,20 @@ pub struct AudioClipNode {
 /// already an unusual arrangement, and the cost of a spare slot is one unused
 /// SVF.
 const CLIP_FILTER_SLOTS: usize = 16;
+
+/// How many filter blocks on one track may run at the same moment: two per
+/// clip of [`CLIP_FILTER_SLOTS`], a stack of one or two being the common
+/// case and a longer one on several clips at once the rare one.
+const CLIP_FILTER_POOL: usize = 2 * CLIP_FILTER_SLOTS;
+
+/// Which clip's which filter block (board report #63) holds a pool slot.
+type FilterOwner = (fontelle_types::ClipId, u32);
+
+/// How often a lane on a block's knob (#63) is read: every 32 frames, under
+/// a millisecond, where a lane on a gain is read every frame. A filter's
+/// coefficients cost a `tan` to build, and a corner moved in 0.7 ms steps
+/// is a sweep to the ear.
+const FILTER_CURVE_CHUNK: usize = 32;
 
 impl AudioClipNode {
     pub fn new(store: std::sync::Arc<fontelle_core::AudioStore>) -> Self {
@@ -2470,8 +2488,8 @@ fn align_grain(
 /// the scratch at the same time: `process` splits `self` into its parts exactly
 /// once, and everything after that borrows only what it uses.
 fn filter_slot(
-    filters: &mut [(Option<fontelle_types::ClipId>, fontelle_fx::Filter)],
-    clip: fontelle_types::ClipId,
+    filters: &mut [(Option<FilterOwner>, fontelle_fx::Filter)],
+    clip: FilterOwner,
     claimed: usize,
 ) -> Option<usize> {
     if let Some(index) = filters.iter().position(|(owner, _)| *owner == Some(clip)) {
@@ -2511,10 +2529,12 @@ impl AudioNode for AudioClipNode {
         self.sample_rate = ctx.sample_rate.max(1.0);
         self.filters.clear();
         self.grains.clear();
-        for _ in 0..CLIP_FILTER_SLOTS {
+        for _ in 0..CLIP_FILTER_POOL {
             let mut filter = fontelle_fx::Filter::new();
             filter.prepare(self.sample_rate);
             self.filters.push((None, filter));
+        }
+        for _ in 0..CLIP_FILTER_SLOTS {
             self.grains.push((None, GrainMemo::NONE));
         }
         for channel in &mut self.scratch {
@@ -2626,17 +2646,6 @@ impl AudioNode for AudioClipNode {
             };
             let mut unaligned = GrainMemo::NONE;
 
-            let filtered = clip.filter_engaged();
-            let slot = if filtered {
-                let index = filter_slot(filters, placement.clip, claimed);
-                if index == Some(claimed) {
-                    claimed += 1;
-                }
-                index
-            } else {
-                None
-            };
-
             // One clip's contribution, dry, into the scratch — then the filter
             // over it, then summed in. Two passes rather than one because the
             // filter wants a contiguous run and the output bus already holds
@@ -2722,13 +2731,52 @@ impl AudioNode for AudioClipNode {
                 }
             }
 
-            if let Some(slot) = slot {
+            // The stack, top to bottom, each block over what the one above
+            // left (#63). A bypassed block is skipped; a wide-open one too,
+            // unless a lane is moving it — the lane is what closes it.
+            for block in clip.filters.iter().filter(|b| !b.bypass) {
+                let laned = placement.filter_curves.iter().any(|c| c.block == block.id);
+                if !laned && !fontelle_types::filter_does_something(&block.filter) {
+                    continue;
+                }
+                let Some(slot) = filter_slot(filters, (placement.clip, block.id), claimed) else {
+                    continue;
+                };
+                if slot == claimed {
+                    claimed += 1;
+                }
                 let (a, b) = scratch.split_at_mut(1);
-                let mut sides: [&mut [f32]; MAX_CHANNELS] =
-                    [&mut a[0][..frames], &mut b[0][..frames]];
-                filters[slot]
-                    .1
-                    .process(&mut sides[..channels], &clip.filter, ctx.transport.bpm);
+                let (left, right) = (&mut a[0][..frames], &mut b[0][..frames]);
+                if !laned {
+                    let mut sides: [&mut [f32]; MAX_CHANNELS] = [left, right];
+                    filters[slot].1.process(
+                        &mut sides[..channels],
+                        &block.filter,
+                        ctx.transport.bpm,
+                    );
+                    continue;
+                }
+                let mut from = 0;
+                while from < frames {
+                    let to = (from + FILTER_CURVE_CHUNK).min(frames);
+                    let at = start + from as i64;
+                    let mut config = block.filter;
+                    for curve in placement
+                        .filter_curves
+                        .iter()
+                        .filter(|c| c.block == block.id)
+                    {
+                        if let Some(travel) = curve.at(at) {
+                            curve.param.set(&mut config, travel);
+                        }
+                    }
+                    let mut sides: [&mut [f32]; MAX_CHANNELS] =
+                        [&mut left[from..to], &mut right[from..to]];
+                    filters[slot]
+                        .1
+                        .process(&mut sides[..channels], &config, ctx.transport.bpm);
+                    from = to;
+                }
             }
 
             // A lane on the clip's pan moves it sample by sample (#54).

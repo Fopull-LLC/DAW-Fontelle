@@ -234,6 +234,15 @@ pub enum ParamTarget {
     /// `clip:<clip>/pan` — and its place in the stereo field, 0 left, 1
     /// right.
     ClipPan(crate::ClipId),
+    /// `clip:<clip>/filter<block>/<knob>` — a knob on one of an audio clip's
+    /// filter blocks (board report #63), by the block's id rather than its
+    /// place, so a reorder keeps the lane on its block. Normalised on the
+    /// knob's own travel ([`ClipFilterParam::get`](crate::ClipFilterParam::get)).
+    ClipFilter {
+        clip: crate::ClipId,
+        block: u32,
+        param: crate::ClipFilterParam,
+    },
     /// `mixer:<track>/insert[<slot>]/param/<param>`
     Insert {
         track: crate::MixerTrackId,
@@ -257,6 +266,11 @@ impl ParamTarget {
             }
             Self::ClipGain(clip) => format!("clip:{}/gain", clip.data().as_ffi()),
             Self::ClipPan(clip) => format!("clip:{}/pan", clip.data().as_ffi()),
+            Self::ClipFilter { clip, block, param } => format!(
+                "clip:{}/filter{block}/{}",
+                clip.data().as_ffi(),
+                param.key()
+            ),
             Self::Insert { track, slot, param } => format!(
                 "mixer:{}/insert[{slot}]/param/{param}",
                 track.data().as_ffi()
@@ -302,7 +316,15 @@ impl ParamTarget {
             return match field {
                 "gain" => Some(Self::ClipGain(clip)),
                 "pan" => Some(Self::ClipPan(clip)),
-                _ => None,
+                _ => {
+                    let rest = field.strip_prefix("filter")?;
+                    let (block, knob) = rest.split_once('/')?;
+                    Some(Self::ClipFilter {
+                        clip,
+                        block: block.parse().ok()?,
+                        param: crate::ClipFilterParam::from_key(knob)?,
+                    })
+                }
             };
         }
         let rest = text.strip_prefix("mixer:")?;
@@ -337,7 +359,8 @@ impl ParamTarget {
             | Self::ChannelPan(_)
             | Self::ChannelPatch { .. }
             | Self::ClipGain(_)
-            | Self::ClipPan(_) => None,
+            | Self::ClipPan(_)
+            | Self::ClipFilter { .. } => None,
             Self::TrackGain(track) | Self::TrackPan(track) => Some(*track),
             Self::Insert { track, .. } => Some(*track),
         }

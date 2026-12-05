@@ -31,7 +31,7 @@ use fontelle_types::{
 };
 use fontelle_ui::canvas::{
     AUDIO_ROWS, AudioField, MAX_CLIP_PITCH, MIN_CLIP_PITCH, audio_editor_hit, audio_editor_layout,
-    audio_row_label, audio_row_value, nudge_audio_row, nudge_route,
+    audio_row_label, audio_row_value, audio_rows, nudge_audio_row, nudge_route,
 };
 use fontelle_ui::layout::Rect;
 use fontelle_ui::theme::Theme;
@@ -58,6 +58,20 @@ fn a_clip() -> AudioClipData {
     )
 }
 
+/// A clip with one filter block, and that block's id.
+fn filtered() -> (AudioClipData, u32) {
+    let mut clip = a_clip();
+    let id = clip.add_filter().unwrap();
+    // Wide open, so a knob test starts from the neutral the old single
+    // filter started from.
+    clip.filter_block_mut(id).unwrap().filter.cutoff_hz = fontelle_types::MAX_FILTER_HZ;
+    (clip, id)
+}
+
+fn block(clip: &AudioClipData, id: u32) -> fontelle_types::FilterConfig {
+    clip.filter_block(id).unwrap().filter
+}
+
 /// Steps `field` `n` times in `direction`.
 fn stepped(mut clip: AudioClipData, field: AudioField, direction: i32, n: usize) -> AudioClipData {
     for _ in 0..n {
@@ -72,11 +86,15 @@ fn stepped(mut clip: AudioClipData, field: AudioField, direction: i32, n: usize)
 fn every_row_says_what_it_is_and_what_it_is_at() {
     // The same rule the settings tab and the tool dialogs follow: a row with no
     // name cannot be identified, and a row with no value cannot be read. A
-    // heading is the exception — it is all name.
-    let clip = a_clip();
-    for row in AUDIO_ROWS {
+    // heading is the exception — it is all name; and so are a filter block's
+    // header and the + New filter button, which are things to press.
+    let (clip, _) = filtered();
+    for row in audio_rows(&clip) {
         assert!(!audio_row_label(row).is_empty(), "{row:?} has no name");
-        if matches!(row, AudioField::Heading(_)) {
+        if matches!(
+            row,
+            AudioField::Heading(_) | AudioField::FilterBlock(_) | AudioField::AddFilter
+        ) {
             continue;
         }
         assert!(
@@ -90,15 +108,16 @@ fn every_row_says_what_it_is_and_what_it_is_at() {
 fn everything_that_was_asked_for_is_on_it() {
     // *"the boost or the cutoff or resonance of the sound or even changing a
     // fade in or fade out"*, by name.
+    let (clip, id) = filtered();
     for wanted in [
         AudioField::Gain,
-        AudioField::Cutoff,
-        AudioField::Resonance,
+        AudioField::Cutoff(id),
+        AudioField::Resonance(id),
         AudioField::FadeIn,
         AudioField::FadeOut,
     ] {
         assert!(
-            AUDIO_ROWS.contains(&wanted),
+            audio_rows(&clip).contains(&wanted),
             "{wanted:?} is not on the editor"
         );
     }
@@ -138,20 +157,16 @@ fn the_cutoff_steps_by_ear_rather_than_by_hertz() {
     // Equal steps in Hz are useless: a hundred hertz is a third of the way up
     // the bass and inaudible at the top. So it steps by a ratio, which is what
     // a filter knob does.
-    let clip = a_clip();
+    let (clip, id) = filtered();
     let mut low = clip.clone();
-    low.filter.cutoff_hz = 200.0;
+    low.filter_block_mut(id).unwrap().filter.cutoff_hz = 200.0;
     let mut high = clip;
-    high.filter.cutoff_hz = 8000.0;
+    high.filter_block_mut(id).unwrap().filter.cutoff_hz = 8000.0;
 
-    let low_step = stepped(low.clone(), AudioField::Cutoff, 1, 1)
-        .filter
-        .cutoff_hz
-        - low.filter.cutoff_hz;
-    let high_step = stepped(high.clone(), AudioField::Cutoff, 1, 1)
-        .filter
-        .cutoff_hz
-        - high.filter.cutoff_hz;
+    let low_step = block(&stepped(low.clone(), AudioField::Cutoff(id), 1, 1), id).cutoff_hz
+        - block(&low, id).cutoff_hz;
+    let high_step = block(&stepped(high.clone(), AudioField::Cutoff(id), 1, 1), id).cutoff_hz
+        - block(&high, id).cutoff_hz;
     assert!(
         high_step > low_step * 4.0,
         "the step is nearly constant: {low_step} at 200 Hz, {high_step} at 8 kHz"
@@ -160,37 +175,37 @@ fn the_cutoff_steps_by_ear_rather_than_by_hertz() {
 
 #[test]
 fn the_cutoff_never_leaves_what_the_filter_can_do() {
-    let clip = a_clip();
-    let top = stepped(clip.clone(), AudioField::Cutoff, 1, 500);
-    assert!(top.filter.cutoff_hz <= fontelle_types::MAX_FILTER_HZ);
-    let bottom = stepped(clip, AudioField::Cutoff, -1, 500);
-    assert!(bottom.filter.cutoff_hz >= fontelle_types::MIN_FILTER_HZ);
+    let (clip, id) = filtered();
+    let top = stepped(clip.clone(), AudioField::Cutoff(id), 1, 500);
+    assert!(block(&top, id).cutoff_hz <= fontelle_types::MAX_FILTER_HZ);
+    let bottom = stepped(clip, AudioField::Cutoff(id), -1, 500);
+    assert!(block(&bottom, id).cutoff_hz >= fontelle_types::MIN_FILTER_HZ);
 }
 
 #[test]
 fn the_resonance_runs_from_none_to_all_of_it_and_no_further() {
-    let clip = a_clip();
-    assert_eq!(clip.filter.resonance, 0.0);
-    let up = stepped(clip.clone(), AudioField::Resonance, 1, 500);
-    assert_eq!(up.filter.resonance, 1.0);
-    let down = stepped(clip, AudioField::Resonance, -1, 500);
-    assert_eq!(down.filter.resonance, 0.0);
+    let (clip, id) = filtered();
+    assert_eq!(block(&clip, id).resonance, 0.0);
+    let up = stepped(clip.clone(), AudioField::Resonance(id), 1, 500);
+    assert_eq!(block(&up, id).resonance, 1.0);
+    let down = stepped(clip, AudioField::Resonance(id), -1, 500);
+    assert_eq!(block(&down, id).resonance, 0.0);
 }
 
 #[test]
 fn a_choice_wraps_where_a_number_stops() {
     // Six filter shapes are a set with no ends; stopping at one would mean
     // knowing to go back through the others to reach it.
-    let clip = a_clip();
+    let (clip, id) = filtered();
     let mut seen = Vec::new();
     let mut walking = clip.clone();
     for _ in 0..FilterShape::ALL.len() {
-        walking = stepped(walking, AudioField::FilterShape, 1, 1);
-        seen.push(walking.filter.shape);
+        walking = stepped(walking, AudioField::FilterShape(id), 1, 1);
+        seen.push(block(&walking, id).shape);
     }
     assert_eq!(
         seen.last(),
-        Some(&clip.filter.shape),
+        Some(&block(&clip, id).shape),
         "it did not come round"
     );
 
@@ -255,8 +270,8 @@ fn the_speed_and_the_pitch_stay_inside_what_the_player_will_read() {
 fn nothing_a_click_can_do_makes_a_clip_the_player_would_choke_on() {
     // The blanket claim, swept over every row both ways. Everything here
     // reaches the audio thread.
-    let mut clip = a_clip();
-    for row in AUDIO_ROWS {
+    let (mut clip, _) = filtered();
+    for row in audio_rows(&clip) {
         for direction in [1, -1] {
             clip = stepped(clip, row, direction, 40);
             assert!(
@@ -279,7 +294,7 @@ fn nothing_a_click_can_do_makes_a_clip_the_player_would_choke_on() {
 fn the_editor_shows_the_clip_it_is_editing() {
     // A list of numbers with nothing to look at is a list of numbers. The
     // waveform across the top is what makes a fade something you can aim.
-    let l = audio_editor_layout(body(), &metrics(), AUDIO_ROWS.len());
+    let l = audio_editor_layout(body(), &metrics(), &AUDIO_ROWS, 0.0);
     assert!(!l.waveform.is_empty());
     assert!(
         l.waveform.y < l.rows[0].1.y,
@@ -295,7 +310,7 @@ fn the_editor_shows_the_clip_it_is_editing() {
 
 #[test]
 fn a_click_on_a_row_finds_that_row() {
-    let l = audio_editor_layout(body(), &metrics(), AUDIO_ROWS.len());
+    let l = audio_editor_layout(body(), &metrics(), &AUDIO_ROWS, 0.0);
     for (field, rect) in &l.rows {
         if rect.is_empty() {
             continue;
@@ -308,7 +323,7 @@ fn a_click_on_a_row_finds_that_row() {
 
 #[test]
 fn nothing_in_the_editor_is_drawn_outside_it_or_over_anything_else() {
-    let l = audio_editor_layout(body(), &metrics(), AUDIO_ROWS.len());
+    let l = audio_editor_layout(body(), &metrics(), &AUDIO_ROWS, 0.0);
     for (field, rect) in &l.rows {
         if rect.is_empty() {
             continue;
@@ -332,7 +347,7 @@ fn nothing_in_the_editor_is_drawn_outside_it_or_over_anything_else() {
 #[test]
 fn a_panel_too_short_for_every_row_still_shows_what_it_can() {
     let short = Rect::new(0.0, 0.0, 400.0, 90.0);
-    let l = audio_editor_layout(short, &metrics(), AUDIO_ROWS.len());
+    let l = audio_editor_layout(short, &metrics(), &AUDIO_ROWS, 0.0);
     assert_eq!(l.rows.len(), AUDIO_ROWS.len(), "the list changed length");
     for (field, rect) in &l.rows {
         assert!(
@@ -547,7 +562,8 @@ use fontelle_ui::canvas::{
 
 #[test]
 fn every_row_has_a_control_and_a_heading_has_none() {
-    for field in AUDIO_ROWS {
+    let (clip, _) = filtered();
+    for field in audio_rows(&clip) {
         let control = audio_row_control(field);
         match field {
             AudioField::Heading(_) => assert_eq!(control, AudioControl::None, "{field:?}"),
@@ -562,18 +578,20 @@ fn the_compact_continuous_values_are_knobs_and_the_fades_are_sliders() {
     // each; the fades keep a slider because a fade wants long, readable travel.
     // Both are continuous — a knob and a slider are the same value read two
     // ways, so `audio_row_fraction` answers for either.
+    let (clip, id) = filtered();
     for field in [
         AudioField::Gain,
         AudioField::Pan,
         AudioField::Pitch,
         AudioField::Speed,
-        AudioField::Cutoff,
-        AudioField::Resonance,
-        AudioField::Drive,
+        AudioField::Cutoff(id),
+        AudioField::Resonance(id),
+        AudioField::Drive(id),
+        AudioField::FilterGain(id),
     ] {
         assert_eq!(audio_row_control(field), AudioControl::Knob, "{field:?}");
         assert!(
-            audio_row_fraction(&a_clip(), field).is_some(),
+            audio_row_fraction(&clip, field).is_some(),
             "{field:?} is a knob with nowhere to sit"
         );
     }
@@ -591,7 +609,7 @@ fn a_list_of_values_is_a_drop_down_and_an_on_off_is_a_switch() {
         AudioField::Loop,
         AudioField::FadeInCurve,
         AudioField::FadeOutCurve,
-        AudioField::FilterShape,
+        AudioField::FilterShape(0),
     ] {
         assert_eq!(audio_row_control(field), AudioControl::Choice, "{field:?}");
     }
@@ -602,13 +620,13 @@ fn a_list_of_values_is_a_drop_down_and_an_on_off_is_a_switch() {
 
 #[test]
 fn a_drop_down_lists_what_the_row_can_be_and_says_which_it_is_on() {
-    let mut clip = a_clip();
+    let (mut clip, id) = filtered();
     for field in [
         AudioField::Stretch,
         AudioField::Loop,
         AudioField::FadeInCurve,
         AudioField::FadeOutCurve,
-        AudioField::FilterShape,
+        AudioField::FilterShape(id),
     ] {
         let choices = audio_row_choices(field);
         assert!(choices.len() >= 2, "{field:?} listed {choices:?}");
@@ -637,10 +655,10 @@ fn the_route_row_leaves_its_list_to_the_window() {
 
 #[test]
 fn choosing_a_row_out_of_range_leaves_it_alone() {
-    let mut clip = a_clip();
-    let before = clip.filter.shape;
-    choose_audio_row(&mut clip, AudioField::FilterShape, 99);
-    assert_eq!(clip.filter.shape, before);
+    let (mut clip, id) = filtered();
+    let before = block(&clip, id).shape;
+    choose_audio_row(&mut clip, AudioField::FilterShape(id), 99);
+    assert_eq!(block(&clip, id).shape, before);
 }
 
 #[test]
@@ -658,17 +676,19 @@ fn a_switch_flips_and_says_which_way_it_is() {
 #[test]
 fn a_slider_reads_back_what_it_was_set_to() {
     // The round trip, which is what makes the handle land under the pointer.
+    let (_, id) = filtered();
     for field in [
         AudioField::Gain,
         AudioField::Pan,
         AudioField::Speed,
         AudioField::FadeIn,
-        AudioField::Cutoff,
-        AudioField::Resonance,
-        AudioField::Drive,
+        AudioField::Cutoff(id),
+        AudioField::Resonance(id),
+        AudioField::Drive(id),
+        AudioField::FilterGain(id),
     ] {
         for t in [0.0f32, 0.13, 0.37, 0.62, 0.88, 1.0] {
-            let mut clip = a_clip();
+            let (mut clip, _) = filtered();
             set_audio_row_fraction(&mut clip, field, t);
             let back = audio_row_fraction(&clip, field).unwrap();
             assert!(
@@ -718,11 +738,12 @@ fn the_sliders_that_are_ratios_run_logarithmically() {
         middle < 1.5,
         "the middle of a linear speed track would be {middle:.2}\u{d7}"
     );
-    set_audio_row_fraction(&mut clip, AudioField::Cutoff, 0.5);
+    let id = clip.add_filter().unwrap();
+    set_audio_row_fraction(&mut clip, AudioField::Cutoff(id), 0.5);
     assert!(
-        clip.filter.cutoff_hz < 4000.0,
+        block(&clip, id).cutoff_hz < 4000.0,
         "the middle of the cutoff track is a musical middle, got {} Hz",
-        clip.filter.cutoff_hz
+        block(&clip, id).cutoff_hz
     );
 }
 
@@ -754,9 +775,15 @@ fn a_sliders_fill_grows_from_the_value_that_does_nothing() {
     assert_eq!(audio_row_neutral(AudioField::Pan), Some(0.5));
     assert_eq!(audio_row_neutral(AudioField::Pitch), Some(0.5));
     // Wide open does nothing, and that is the top of the track.
-    assert_eq!(audio_row_neutral(AudioField::Cutoff), Some(1.0));
+    assert_eq!(audio_row_neutral(AudioField::Cutoff(0)), Some(1.0));
+    // A filter's gain is a cut or a boost, from the middle.
+    assert_eq!(audio_row_neutral(AudioField::FilterGain(0)), Some(0.5));
     // And these start at nothing, so they grow from the left.
-    for field in [AudioField::FadeIn, AudioField::Resonance, AudioField::Drive] {
+    for field in [
+        AudioField::FadeIn,
+        AudioField::Resonance(0),
+        AudioField::Drive(0),
+    ] {
         assert_eq!(audio_row_neutral(field), Some(0.0), "{field:?}");
     }
     assert_eq!(
@@ -788,7 +815,7 @@ fn a_fade_slider_spends_its_travel_where_the_useful_lengths_are() {
 #[test]
 fn knobs_in_a_group_are_laid_out_side_by_side_as_a_grid() {
     use fontelle_ui::canvas::audio_knob_rect;
-    let l = audio_editor_layout(body(), &metrics(), AUDIO_ROWS.len());
+    let l = audio_editor_layout(body(), &metrics(), &AUDIO_ROWS, 0.0);
     let cell = |want: AudioField| {
         l.rows
             .iter()
@@ -819,7 +846,7 @@ fn knobs_in_a_group_are_laid_out_side_by_side_as_a_grid() {
 #[test]
 fn a_track_sits_in_the_right_hand_half_of_its_row_and_maps_both_ways() {
     // A slider row — the fades are the sliders now; the boost et al. are knobs.
-    let layout = audio_editor_layout(body(), &metrics(), AUDIO_ROWS.len());
+    let layout = audio_editor_layout(body(), &metrics(), &AUDIO_ROWS, 0.0);
     let (_, row) = layout
         .rows
         .iter()
@@ -907,23 +934,25 @@ mod several {
         open.pan = -0.4;
         open.pitch_semitones = 3.0;
         open.speed = 1.5;
-        open.filter.cutoff_hz = 900.0;
-        open.filter.resonance = 0.3;
-        open.filter.drive = 0.6;
-        open.filter.shape = FilterShape::ALL[1];
+        let id = open.add_filter().unwrap();
+        let filter = &mut open.filter_block_mut(id).unwrap().filter;
+        filter.cutoff_hz = 900.0;
+        filter.resonance = 0.3;
+        filter.drive = 0.6;
+        filter.shape = FilterShape::ALL[1];
         open.stretch = ClipStretch::ALL[1];
         open.loop_mode = ClipLoopMode::ALL[1];
         open.fade_in.curve = FadeCurve::ALL[1];
         open.fade_out.curve = FadeCurve::ALL[2];
         open.mixer_track = a_few_tracks()[1];
         let mut other = take("b.wav", 48_000, 48_000);
-        for field in AUDIO_ROWS {
+        for field in audio_rows(&open) {
             copy_audio_field(field, &open, &mut other);
         }
         assert_eq!(other.pan, open.pan);
         assert_eq!(other.pitch_semitones, open.pitch_semitones);
         assert_eq!(other.speed, open.speed);
-        assert_eq!(other.filter, open.filter);
+        assert_eq!(other.filters, open.filters, "the filter stack too");
         assert_eq!(other.stretch, open.stretch);
         assert_eq!(other.loop_mode, open.loop_mode);
         assert_eq!(other.fade_in.curve, open.fade_in.curve);
@@ -982,4 +1011,181 @@ fn the_header_offers_analyze_musically() {
     // Too narrow a window keeps the name and drops the button.
     let narrow = fontelle_ui::layout::Rect::new(0.0, 0.0, 120.0, 28.0);
     assert!(fontelle_ui::canvas::audio_analyze_button(narrow).is_empty());
+}
+
+// ------------------------------------------------- the filter stack (#63) ---
+//
+// Ty, 2026-12-05: *"shows the filter section empty at the start, with a +
+// new filter button. clicking it adds a filter with the options in a modular
+// filter block in that section and the + new filter button goes below that
+// now … you should be able to reorder the filters too."*
+
+use fontelle_ui::canvas::filter_block_parts;
+
+#[test]
+fn a_clip_without_filters_shows_the_section_empty_with_its_button() {
+    let rows = audio_rows(&a_clip());
+    let at = rows
+        .iter()
+        .position(|r| *r == AudioField::Heading("Filters"))
+        .expect("a Filters section");
+    assert_eq!(rows[at + 1..], [AudioField::AddFilter], "{rows:?}");
+    assert_eq!(rows, AUDIO_ROWS.to_vec(), "the plain clip's rows");
+    assert_eq!(audio_row_label(AudioField::AddFilter), "+ New filter");
+    assert_eq!(
+        audio_row_control(AudioField::AddFilter),
+        AudioControl::Button
+    );
+}
+
+#[test]
+fn each_block_is_its_header_its_shape_and_its_knobs_with_the_button_under_the_last() {
+    let mut clip = a_clip();
+    let a = clip.add_filter().unwrap();
+    let b = clip.add_filter().unwrap();
+    let rows = audio_rows(&clip);
+    let at = rows
+        .iter()
+        .position(|r| *r == AudioField::Heading("Filters"))
+        .unwrap();
+    let block = |id| {
+        vec![
+            AudioField::FilterBlock(id),
+            AudioField::FilterShape(id),
+            AudioField::Cutoff(id),
+            AudioField::Resonance(id),
+            AudioField::Drive(id),
+            AudioField::FilterGain(id),
+        ]
+    };
+    let mut expected = block(a);
+    expected.extend(block(b));
+    expected.push(AudioField::AddFilter);
+    assert_eq!(rows[at + 1..], expected[..]);
+    assert_eq!(audio_row_label(AudioField::FilterBlock(a)), "Filter 1");
+    assert_eq!(
+        audio_row_control(AudioField::FilterBlock(a)),
+        AudioControl::Block
+    );
+    // After a reorder the names follow the order, not the ids.
+    clip.move_filter(b, 0);
+    let rows = audio_rows(&clip);
+    assert_eq!(rows[at + 1], AudioField::FilterBlock(b));
+}
+
+#[test]
+fn a_full_stack_has_no_button() {
+    let mut clip = a_clip();
+    while clip.add_filter().is_some() {}
+    assert!(!audio_rows(&clip).contains(&AudioField::AddFilter));
+}
+
+#[test]
+fn a_blocks_header_has_a_grip_a_bypass_and_a_remove_that_do_not_overlap() {
+    let row = Rect::new(10.0, 100.0, 380.0, 24.0);
+    let parts = filter_block_parts(row, &metrics());
+    for (name, r) in [
+        ("grip", parts.grip),
+        ("bypass", parts.bypass),
+        ("remove", parts.remove),
+    ] {
+        assert!(!r.is_empty(), "{name}");
+        assert_eq!(r.intersection(&row), r, "{name} escapes the header");
+    }
+    assert!(parts.grip.right() <= parts.bypass.x);
+    assert!(parts.bypass.right() <= parts.remove.x);
+    assert!(parts.grip.x < row.x + 30.0, "the grip is at the front");
+    assert!(
+        parts.remove.right() > row.right() - 30.0,
+        "remove is at the end"
+    );
+}
+
+#[test]
+fn a_blocks_knobs_change_that_block_and_no_other() {
+    let mut clip = a_clip();
+    let a = clip.add_filter().unwrap();
+    let b = clip.add_filter().unwrap();
+    let before = block(&clip, b);
+    set_audio_row_fraction(&mut clip, AudioField::Resonance(a), 0.7);
+    assert!((block(&clip, a).resonance - 0.7).abs() < 0.03);
+    assert_eq!(block(&clip, b), before, "the other block is untouched");
+    assert_eq!(audio_row_value(&clip, AudioField::FilterGain(a)), "+0.0 dB");
+}
+
+/// A row aimed at a block that is gone — the stack changed under an open
+/// menu — does nothing and reads as nothing, rather than panicking.
+#[test]
+fn a_row_for_a_block_that_is_gone_does_nothing() {
+    let mut clip = a_clip();
+    let before = clip.clone();
+    set_audio_row_fraction(&mut clip, AudioField::Cutoff(42), 0.2);
+    nudge_audio_row(&mut clip, AudioField::Drive(42), 1, 48_000);
+    choose_audio_row(&mut clip, AudioField::FilterShape(42), 1);
+    assert_eq!(clip, before);
+    assert_eq!(audio_row_fraction(&clip, AudioField::Cutoff(42)), None);
+}
+
+#[test]
+fn a_tall_stack_scrolls_and_the_button_comes_into_view() {
+    let mut clip = a_clip();
+    for _ in 0..fontelle_types::MAX_CLIP_FILTERS - 1 {
+        clip.add_filter();
+    }
+    let rows = audio_rows(&clip);
+    let short = Rect::new(0.0, 0.0, 400.0, 500.0);
+    let top = audio_editor_layout(short, &metrics(), &rows, 0.0);
+    let button = |l: &fontelle_ui::canvas::AudioEditorLayout| {
+        l.rows
+            .iter()
+            .find(|(f, _)| *f == AudioField::AddFilter)
+            .map(|(_, r)| *r)
+            .unwrap()
+    };
+    assert!(button(&top).is_empty(), "past the bottom at the top");
+    assert!(top.scroll_max > 0.0);
+    let bottom = audio_editor_layout(short, &metrics(), &rows, top.scroll_max);
+    let b = button(&bottom);
+    assert!(!b.is_empty(), "in view scrolled to the end");
+    assert_eq!(b.intersection(&short), b);
+    // The waveform stays put while the rows move under it.
+    assert_eq!(bottom.waveform, top.waveform);
+    for (field, rect) in &bottom.rows {
+        assert!(
+            rect.is_empty() || !rect.intersects(&bottom.waveform),
+            "{field:?} scrolled over the waveform"
+        );
+    }
+}
+
+/// A row half scrolled under the waveform is hidden, not squashed: a knob
+/// cell cut to a sliver drew a knob a few pixels across.
+#[test]
+fn a_row_part_way_out_of_view_is_hidden_rather_than_squashed() {
+    let mut clip = a_clip();
+    for _ in 0..4 {
+        clip.add_filter();
+    }
+    let rows = audio_rows(&clip);
+    let short = Rect::new(0.0, 0.0, 400.0, 500.0);
+    let whole = audio_editor_layout(
+        Rect::new(0.0, 0.0, 400.0, 100_000.0),
+        &metrics(),
+        &rows,
+        0.0,
+    );
+    for scroll in [7.0, 31.0, 55.0, 100.0] {
+        let l = audio_editor_layout(short, &metrics(), &rows, scroll);
+        for ((field, seen), (_, full)) in l.rows.iter().zip(&whole.rows) {
+            if seen.is_empty() {
+                continue;
+            }
+            assert!(
+                (seen.height - full.height).abs() < 0.01,
+                "{field:?} squashed to {} of {} at scroll {scroll}",
+                seen.height,
+                full.height
+            );
+        }
+    }
 }

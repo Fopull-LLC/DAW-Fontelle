@@ -251,6 +251,9 @@ enum Drag {
     /// it turns from where it was grabbed rather than jumping to the pointer,
     /// so the start value and grab-y live in [`WindowApp::audio_knob`].
     AudioKnob(crate::canvas::AudioField),
+    /// A filter block on the audio clip editor, carried by its grip to a new
+    /// place in the stack (#63) — moved when it is let go.
+    AudioBlock(u32),
     /// One on an effect's own panel — a compressor's threshold, say. Its own
     /// variant because it writes to a different place, not because it behaves
     /// differently.
@@ -1703,6 +1706,12 @@ pub struct WindowApp {
     /// While a clip-editor knob is turning: the y it was grabbed at and the
     /// value it was on, for the relative drag — see [`Drag::AudioKnob`].
     audio_knob: Option<(f32, f32)>,
+    /// How far the clip window's rows are scrolled under its waveform — a
+    /// tall filter stack (#63) outgrows the window.
+    audio_scroll: f32,
+    /// A filter block being dragged by its grip (#63): its id and where the
+    /// pointer is, so the window can draw where it would land.
+    audio_block_drag: Option<(u32, f32)>,
     /// The transient banner shown after a destructive-but-reversible action.
     toast: Option<Toast>,
     /// The modal shown before an action that cannot be undone by a click.
@@ -2833,6 +2842,8 @@ impl WindowApp {
             import_kind: fontelle_types::FolderKind::Midi,
             audio_clip: None,
             audio_knob: None,
+            audio_scroll: 0.0,
+            audio_block_drag: None,
             toast: None,
             confirm: None,
             save_prompt: None,
@@ -2858,6 +2869,8 @@ impl WindowApp {
             audio_layout: crate::canvas::AudioEditorLayout {
                 waveform: crate::layout::Rect::ZERO,
                 rows: Vec::new(),
+                scroll_max: 0.0,
+                scroll: 0.0,
             },
             tools_panel: None,
             sidebar_width: None,
@@ -4890,9 +4903,11 @@ impl WindowApp {
             | Drag::FlopMatrix(_)
             | Drag::FlopRackMix(_)
             | Drag::SettingSlider(_) => Some(Pointer::ResizeX),
-            Drag::FlopAssign | Drag::FlopSlot | Drag::FlopRoute | Drag::FlopShape => {
-                Some(Pointer::Grabbing)
-            }
+            Drag::FlopAssign
+            | Drag::FlopSlot
+            | Drag::FlopRoute
+            | Drag::FlopShape
+            | Drag::AudioBlock(_) => Some(Pointer::Grabbing),
             // A response is dragged in both axes at once, like a band handle;
             // a sequencer's steps are set by height as the pointer crosses.
             Drag::FlopResponse(_)
@@ -6020,13 +6035,18 @@ impl WindowApp {
         let (w, h) = EditorKind::AudioClip.default_size();
         let probe = editor_window_layout(w as f32, h as f32, m);
         let chrome = h as f32 - probe.body.height;
-        let content = crate::canvas::audio_editor_content_height(
-            probe.body.width,
-            m,
-            crate::canvas::AUDIO_ROWS.len(),
-        );
+        let rows = self.audio_rows();
+        let content = crate::canvas::audio_editor_content_height(probe.body.width, m, &rows);
         let tall = (content + chrome).ceil() as u32;
         (w, tall.clamp(h, EFFECT_WINDOW_TALLEST))
+    }
+
+    /// The rows the open clip is drawn with — its filter blocks among them.
+    fn audio_rows(&self) -> Vec<crate::canvas::AudioField> {
+        match &self.audio_clip {
+            Some(open) => crate::canvas::audio_rows(&open.data),
+            None => crate::canvas::AUDIO_ROWS.to_vec(),
+        }
     }
 
     /// How big the effect window opens for the grid of knobs in it: tall
@@ -6427,6 +6447,9 @@ impl WindowApp {
         (
             self.analyze_state.scale.to_bits(),
             self.audio_clip.as_ref().map(|open| open.id),
+            // A block added or taken away changes how tall the window wants
+            // to be (#63).
+            self.audio_clip.as_ref().map(|open| open.data.filters.len()),
             knobs(self.insert_view.as_ref()),
             knobs(self.instrument.as_ref()),
             self.editors
@@ -6825,11 +6848,10 @@ impl WindowApp {
                         crate::canvas::eq_band_curve_points(&self.eq_layout, &config, self.eq_band);
                 }
                 EditorKind::AudioClip => {
-                    self.audio_layout = crate::canvas::audio_editor_layout(
-                        body,
-                        &m,
-                        crate::canvas::AUDIO_ROWS.len(),
-                    );
+                    let rows = self.audio_rows();
+                    self.audio_layout =
+                        crate::canvas::audio_editor_layout(body, &m, &rows, self.audio_scroll);
+                    self.audio_scroll = self.audio_layout.scroll;
                 }
                 EditorKind::Analyze => self.relayout_analyze(body),
             }
@@ -7058,6 +7080,12 @@ impl WindowApp {
                 self.singer_scroll = (self.singer_scroll - steps * 40.0).max(0.0);
                 self.relayout_editors();
             }
+            // The clip window's rows, under its waveform, once a filter
+            // stack has made them taller than the window (#63).
+            if kind == EditorKind::AudioClip {
+                self.audio_scroll = (self.audio_scroll - steps * 40.0).max(0.0);
+                self.relayout_editors();
+            }
             if kind == EditorKind::Instrument {
                 if self.wheel_flopsynth_control(x, y, steps) {
                     self.redraw_editor(kind);
@@ -7273,7 +7301,12 @@ impl WindowApp {
                         Some(AudioControl::Slider) => Pointer::ResizeX,
                         // A knob is dragged up and down.
                         Some(AudioControl::Knob) => Pointer::ResizeY,
-                        Some(AudioControl::Switch | AudioControl::Choice) => Pointer::Hand,
+                        Some(
+                            AudioControl::Switch
+                            | AudioControl::Choice
+                            | AudioControl::Block
+                            | AudioControl::Button,
+                        ) => Pointer::Hand,
                     }
                 }
                 EditorKind::Analyze => self.analyze_pointer(),
@@ -7618,6 +7651,146 @@ impl WindowApp {
                 self.write_audio_clip(field);
             }
             AudioControl::Choice => self.open_audio_menu(field),
+            AudioControl::Button => {
+                let Some(open) = &mut self.audio_clip else {
+                    return;
+                };
+                if open.data.add_filter().is_some() {
+                    // To the end, so the new block and the button under it
+                    // are in view: the layout clamps it to how far it goes.
+                    self.audio_scroll = f32::MAX;
+                    self.write_audio_step(field);
+                }
+            }
+            AudioControl::Block => {
+                let Some(id) = crate::canvas::audio_row_block(field) else {
+                    return;
+                };
+                let Some(row) = self
+                    .audio_layout
+                    .rows
+                    .iter()
+                    .find(|(f, _)| *f == field)
+                    .map(|(_, r)| *r)
+                else {
+                    return;
+                };
+                let parts = crate::canvas::filter_block_parts(row, &self.options.theme.metrics);
+                let Some(open) = &mut self.audio_clip else {
+                    return;
+                };
+                if parts.remove.contains(x, y) {
+                    open.data.remove_filter(id);
+                    self.write_audio_step(field);
+                } else if parts.bypass.contains(x, y) {
+                    if let Some(block) = open.data.filter_block_mut(id) {
+                        block.bypass = !block.bypass;
+                    }
+                    self.write_audio_step(field);
+                } else {
+                    // The grip — or anywhere else on the header, which is
+                    // where a hand reaches for to move a block.
+                    self.drag = Drag::AudioBlock(id);
+                    self.audio_block_drag = Some((id, y));
+                    self.redraw_editor(EditorKind::AudioClip);
+                }
+            }
+        }
+    }
+
+    /// One thing done to the open clip's filter stack — a block added,
+    /// removed, bypassed or moved — written as **one undo** of its own: the
+    /// gesture is closed either side, so two blocks added are two steps
+    /// back, not one.
+    fn write_audio_step(&mut self, field: crate::canvas::AudioField) {
+        if let Some(doc) = &mut self.options.document {
+            doc.end_gesture();
+        }
+        self.write_audio_clip(field);
+        if let Some(doc) = &mut self.options.document {
+            doc.end_gesture();
+        }
+        self.relayout_editors();
+    }
+
+    /// The place in the stack a block let go of at `y` lands: before the
+    /// first other block whose header's middle is below the pointer.
+    /// Measured on the rows laid out whole — a header scrolled out of view
+    /// still counts as above or below.
+    fn audio_block_landing(&self, id: u32, y: f32) -> usize {
+        let Some(open) = &self.audio_clip else {
+            return 0;
+        };
+        let Some(body) = self
+            .editors
+            .iter()
+            .map(|e| (e.kind, e.panel.body))
+            .chain(self.windowless.iter().copied())
+            .find(|(kind, _)| *kind == EditorKind::AudioClip)
+            .map(|(_, body)| body)
+        else {
+            return 0;
+        };
+        let rows = crate::canvas::audio_rows(&open.data);
+        let tall = crate::layout::Rect::new(body.x, body.y, body.width, 100_000.0);
+        let whole =
+            crate::canvas::audio_editor_layout(tall, &self.options.theme.metrics, &rows, 0.0);
+        whole
+            .rows
+            .iter()
+            .filter_map(|(field, rect)| match field {
+                crate::canvas::AudioField::FilterBlock(other) if *other != id => {
+                    Some(rect.y + rect.height / 2.0 - self.audio_scroll)
+                }
+                _ => None,
+            })
+            .filter(|middle| *middle < y)
+            .count()
+    }
+
+    /// Where the line showing a carried block's landing is drawn: over the
+    /// header it would land in front of, or under the last block.
+    fn audio_block_drop_line(&self) -> Option<f32> {
+        let (id, y) = self.audio_block_drag?;
+        let open = self.audio_clip.as_ref()?;
+        let to = self.audio_block_landing(id, y);
+        let others: Vec<u32> = open
+            .data
+            .filters
+            .iter()
+            .map(|b| b.id)
+            .filter(|b| *b != id)
+            .collect();
+        let rect_of = |field| {
+            self.audio_layout
+                .rows
+                .iter()
+                .find(|(f, r)| *f == field && !r.is_empty())
+                .map(|(_, r)| *r)
+        };
+        match others.get(to) {
+            Some(next) => rect_of(crate::canvas::AudioField::FilterBlock(*next)).map(|r| r.y),
+            None => {
+                let last = others.last()?;
+                rect_of(crate::canvas::AudioField::FilterGain(*last)).map(|r| r.bottom())
+            }
+        }
+    }
+
+    /// A carried block let go of at `y`: moved there, as one undo — or
+    /// nothing, when it lands where it was.
+    fn land_audio_block(&mut self, id: u32, y: f32) {
+        let to = self.audio_block_landing(id, y);
+        let Some(open) = &mut self.audio_clip else {
+            return;
+        };
+        let before: Vec<u32> = open.data.filters.iter().map(|b| b.id).collect();
+        open.data.move_filter(id, to);
+        let after: Vec<u32> = open.data.filters.iter().map(|b| b.id).collect();
+        if before != after {
+            self.write_audio_step(crate::canvas::AudioField::FilterBlock(id));
+        } else {
+            self.redraw_editor(EditorKind::AudioClip);
         }
     }
 
@@ -7755,6 +7928,10 @@ impl WindowApp {
             .find(|info| info.id == clip)
             .map(|info| info.name.clone())
             .unwrap_or_else(|| "Audio".to_string());
+        // Another clip opens at the top of its rows.
+        if self.audio_clip.as_ref().map(|open| open.id) != Some(clip) {
+            self.audio_scroll = 0.0;
+        }
         self.audio_clip = Some(OpenAudioClip {
             id: clip,
             name,
@@ -8009,6 +8186,8 @@ impl WindowApp {
                     sample_rate: open.sample_rate,
                     route_label: &self.audio_route,
                     hover: self.hover_audio,
+                    carried: self.audio_block_drag.map(|(id, _)| id),
+                    drop_line: self.audio_block_drop_line(),
                 })
             }
             EditorKind::Analyze => {
@@ -9544,11 +9723,11 @@ impl WindowApp {
             // Cloned out first: `want` borrows `self.labels` and `self.text`
             // mutably, and the captions are read through `self.audio_clip`.
             let route = self.audio_route.clone();
-            let captions: Vec<String> = crate::canvas::AUDIO_ROWS
+            let captions: Vec<String> = crate::canvas::audio_rows(&open.data)
                 .iter()
                 .flat_map(|field| {
                     [
-                        crate::canvas::audio_row_label(*field).to_string(),
+                        crate::canvas::audio_row_caption(&open.data, *field).into_owned(),
                         crate::canvas::audio_row_value_at(
                             &open.data,
                             *field,
@@ -12018,6 +12197,10 @@ impl WindowApp {
             }
             Drag::AudioRow(field) => self.drag_audio_row(field, x),
             Drag::AudioKnob(field) => self.drag_audio_knob(field, y),
+            Drag::AudioBlock(id) => {
+                self.audio_block_drag = Some((id, y));
+                self.redraw_editor(EditorKind::AudioClip);
+            }
             Drag::InsertKnob => self.drag_insert_knob(y),
             Drag::TuneKnob => self.drag_tune_knob(y),
             Drag::DisgustingBeatCurve => self.drag_disgusting_beat(x, y),
@@ -13153,13 +13336,30 @@ impl WindowApp {
         let target = match field {
             crate::canvas::AudioField::Gain => fontelle_types::ParamTarget::ClipGain(open.id),
             crate::canvas::AudioField::Pan => fontelle_types::ParamTarget::ClipPan(open.id),
-            _ => return,
+            // One knob of one filter block (#63), by the block's id so the
+            // lane stays on it through a reorder.
+            _ => match crate::canvas::audio_row_filter_param(field) {
+                Some((block, param)) => fontelle_types::ParamTarget::ClipFilter {
+                    clip: open.id,
+                    block,
+                    param,
+                },
+                None => return,
+            },
         };
-        let label = format!(
-            "{} \u{2014} {}",
-            open.name,
-            crate::canvas::audio_row_label(field)
-        );
+        let label = match crate::canvas::audio_row_block(field) {
+            Some(block) => format!(
+                "{} \u{2014} Filter {} {}",
+                open.name,
+                open.data.filter_number(block).unwrap_or(1),
+                crate::canvas::audio_row_label(field)
+            ),
+            None => format!(
+                "{} \u{2014} {}",
+                open.name,
+                crate::canvas::audio_row_label(field)
+            ),
+        };
         let at = self.view.position_sample;
         if let Some(doc) = &mut self.options.document {
             let at = doc.playhead_song_tick(at);
@@ -13311,6 +13511,12 @@ impl WindowApp {
         {
             doc.end_gesture();
         }
+        if let Drag::AudioBlock(id) = self.drag
+            && let Some((_, y)) = self.audio_block_drag
+        {
+            self.land_audio_block(id, y);
+        }
+        self.audio_block_drag = None;
         self.audio_knob = None;
         self.drag = Drag::None;
         self.end_edge_scroll();
@@ -21762,11 +21968,15 @@ impl WindowApp {
             // A clip's Gain and Pan can be automated (board report #54):
             // *Automate* first, as on every other knob, then the value rows.
             MenuTarget::AudioKnob(field) => {
-                let label = crate::canvas::audio_row_label(*field).to_string();
+                let label = match &self.audio_clip {
+                    Some(open) => crate::canvas::audio_row_caption(&open.data, *field).into_owned(),
+                    None => crate::canvas::audio_row_label(*field).into_owned(),
+                };
                 let mut entries = vec![MenuEntry::disabled(label.clone())];
                 if audio_knob_automates(*field) {
                     entries.push(MenuEntry::new(format!("Automate {label}")));
                 }
+                entries.push(MenuEntry::new("Type value\u{2026}"));
                 entries.push(MenuEntry::new("Copy value").after_rule());
                 entries.push(if self.knob_clipboard.is_some() {
                     MenuEntry::new("Paste value")
@@ -23233,6 +23443,20 @@ impl WindowApp {
                 };
                 (name.clone(), display.unwrap_or_default())
             }
+            MenuTarget::AudioKnob(field) => {
+                let Some(open) = &self.audio_clip else {
+                    return;
+                };
+                (
+                    crate::canvas::audio_row_caption(&open.data, *field).into_owned(),
+                    crate::canvas::audio_row_value_at(
+                        &open.data,
+                        *field,
+                        open.sample_rate,
+                        &self.audio_route,
+                    ),
+                )
+            }
             _ => return,
         };
         let bounds = match target.editor_window() {
@@ -23267,6 +23491,22 @@ impl WindowApp {
     /// a toast saying it is not a value the knob takes.
     fn type_knob(&mut self, knob: &MenuTarget, text: &str) {
         use crate::canvas::MixerControl;
+        // The clip window's knobs are set on its working copy and written
+        // through, the way a drag on them is.
+        if let MenuTarget::AudioKnob(field) = knob {
+            let field = *field;
+            let landed = self.audio_clip.as_mut().is_some_and(|open| {
+                crate::canvas::set_audio_row_from_text(&mut open.data, field, text)
+            });
+            if landed {
+                self.write_audio_step(field);
+                self.refresh_title();
+            } else {
+                self.show_toast(format!("\"{text}\" is not a value this knob takes"), false);
+                self.redraw_editors();
+            }
+            return;
+        }
         let Some(doc) = &mut self.options.document else {
             return;
         };
@@ -24348,13 +24588,14 @@ impl WindowApp {
                     index
                 };
                 match row {
-                    1 => {
+                    1 => self.ask_knob_value(&MenuTarget::AudioKnob(field)),
+                    2 => {
                         self.knob_clipboard = self
                             .audio_clip
                             .as_ref()
                             .and_then(|open| crate::canvas::audio_row_fraction(&open.data, field));
                     }
-                    2 => {
+                    3 => {
                         if let Some(value) = self.knob_clipboard
                             && let Some(open) = &mut self.audio_clip
                         {
@@ -29404,5 +29645,5 @@ fn audio_knob_automates(field: crate::canvas::AudioField) -> bool {
     matches!(
         field,
         crate::canvas::AudioField::Gain | crate::canvas::AudioField::Pan
-    )
+    ) || crate::canvas::audio_row_filter_param(field).is_some()
 }

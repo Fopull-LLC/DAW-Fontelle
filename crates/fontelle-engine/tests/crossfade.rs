@@ -86,6 +86,7 @@ impl Rig {
             warp: Vec::new(),
             gain_curve: Vec::new(),
             pan_curve: Vec::new(),
+            filter_curves: Vec::new(),
             beats: Vec::new(),
             data: AudioClipData::whole(an_asset(self.asset), length, 48_000),
         }

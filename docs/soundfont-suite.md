@@ -328,3 +328,124 @@ plus the reviewing of each font's terms.
 | Pack export and credits | A pack folder with `.sf2`s, `CREDITS.md` and licence; refuses samples from fonts `judge` refuses |
 | In-app soundfont library | Catalogue, licence card before download, author's URL only, SHA-256 checked, licence saved beside the font |
 | Licences for UI fonts and pictures | The same manifest-and-test rule for `crates/fontelle-ui/fonts/` and `assets/themes/` |
+
+---
+
+## 6. The player suite: layers, samples, and a window to see them (#64)
+
+Board report #64 (Ty, filed 2026-12-05, relayed by W), and Ty's word that
+it ships in full before the beta. It is the **player** half of the suite.
+The maker (§2) and the library (§4) stay as proposed.
+
+### What is there today
+
+A soundfont channel's patch is a copy, kept in the project
+(`Channel::patch_data`). Each zone of the one imported preset is a
+`Layer` with `Source::Sample`. On load only the PCM is re-read from the
+`.sf2` (`bundle.rs::open_document_at`, `library.reload_sf2_samples`).
+So **an edit to the patch is already an override stored in the project,
+never written to the file.** The suite builds on that. Missing today:
+
+- a grouping above `Layer`, so you can say "these 40 zones are one font's
+  preset";
+- an envelope per group (the voice has one amp envelope per patch);
+- mute and solo below the channel;
+- tune on a sampled layer (`patch_params::set_layer` refuses it);
+- any picture of a zone's audio.
+
+### The model
+
+```rust
+// fontelle-core, on Patch — empty for every patch made so far
+pub groups: Vec<LayerGroup>,            // at most MAX_LAYER_GROUPS (8)
+// on Layer
+pub group: u32,                          // the LayerGroup id; 0 by default
+
+pub struct LayerGroup {
+    pub id: u32,                         // kept by a reorder, never reused
+    pub name: String,                    // "FluidR3 — Grand Piano"
+    pub font: Option<AssetRef>,          // where its zones came from
+    pub preset: u16,
+    pub gain_db: f32, pub pan: f32,
+    pub tune_cents: f32,
+    pub start_ms: f32,                   // added to every zone's start
+    pub envelope: EnvelopeConfig,        // this group's amp envelope
+    pub muted: bool, pub soloed: bool,
+}
+```
+
+- **A patch with no groups plays exactly as today.** A soundfont channel
+  gets its groups the first time the suite edits it: the zones it has
+  become group 0, with `envelopes[0]` as that group's envelope and the
+  preset's name as its name. Nothing is migrated on load, so a song opened
+  and not touched writes back byte for byte.
+- `start_ms` is in **milliseconds**, not frames: one group can hold
+  samples at different rates, and a start of "40 ms in" means the same on
+  every one of them.
+- Group order is the stack's order. It decides only what you see, because
+  the layers sound together.
+- Mute and solo are saved with the patch, since they are part of how the
+  instrument is set up. A solo is only heard on its own channel.
+
+### The voice
+
+- Each sounding zone reads its group's gain, pan and tune on top of its
+  own, and starts at `its start + group start_ms × rate`, clamped inside
+  the sample.
+- **One amp envelope per group**: the voice keeps a fixed array of
+  `MAX_LAYER_GROUPS` envelopes (nothing allocates on the audio thread), and
+  each zone is shaped by its group's envelope. The voice ends when every
+  envelope it started has finished. With no groups, it uses the one
+  envelope as today.
+- A muted group's zones are not started. While any group is soloed, only
+  soloed groups start.
+- The note's own release scale, the dB curve and the floors apply to every
+  group's envelope as they apply to the one today.
+
+### Per-sample overrides
+
+The detail view edits the zone's own `Layer` fields, which the project
+already stores:
+
+- start (`playback.start_offset`)
+- tune (`fine_tune_cents`; `set_layer` now takes `tune` on a sampled layer)
+- gain
+- loop start and end
+
+Key and velocity ranges are shown, not edited, in v1. A zone is listed by
+its sample's name and key range. A sample used by two zones appears twice,
+because they are two zones and each has its own settings.
+
+### The window
+
+A soundfont channel's instrument window becomes the suite (the singer
+panel's pattern: a view of its own, built by the host on each revision,
+with knobs still on `patch/...` addresses through `set_instrument_param`):
+
+- **The instrument card** at the top: the channel's volume and pan, its
+  voice settings and its two filters, as today's cells.
+- **The layer stack**: one card per group, like #63's filter blocks.
+  - Header: grip (drag to reorder), the font and preset name (a press
+    changes that layer's font/preset), mute, solo, bin.
+  - Knobs: Volume, Pan, Tune, Start, Attack, Decay, Sustain, Release.
+  - **The overview**: every zone's audio from its start, each normalised,
+    averaged into one picture, with the start as a line you drag. Under
+    it, *Click to edit samples*.
+- **+ Add layer**: a searchable list of every preset in the soundfont bank,
+  where typing filters it. A preset row from the browser can also be
+  dropped on the stack.
+- **The sample page** (from the overview): a *‹ Back to layers* link, then
+  one row per zone. Each row has its name, key range and velocity range,
+  its waveform with its own start line to drag, and Tune, Gain, Loop
+  start and Loop end knobs.
+
+Each thing done to the stack (add, remove, reorder, change font, mute,
+solo) is one undo. A knob drag is one undo, as every knob drag is.
+
+### Not in v1
+
+- Editing key and velocity ranges.
+- Per-zone envelopes, beyond the group's (§1's "keep each zone's own
+  envelope" card still stands).
+- Looping modes the voice cannot yet play (`Sustain`, ping-pong).
+- Plugin soundfont players, which are a black box.
