@@ -107,6 +107,8 @@ pub const MAX_SEND_DB: f32 = MAX_FADER_DB;
 /// delete at its right.
 const OPTION_BYPASS_WIDTH: f32 = 16.0;
 const OPTION_GRIP_WIDTH: f32 = 12.0;
+/// The side of the square a strip is carried by.
+const STRIP_GRIP_WIDTH: f32 = 12.0;
 const OPTION_REMOVE_WIDTH: f32 = 16.0;
 
 /// How much fader a strip keeps whatever else it is asked to show.
@@ -201,6 +203,9 @@ pub struct MixerStripLayout {
     pub frame: Rect,
     /// The track's name, and the part you click to select it.
     pub name: Rect,
+    /// What the strip is carried along the row by, at the left of the name
+    /// row. Empty on the master, which is pinned.
+    pub grip: Rect,
     /// The pan control: a horizontal strip with a centre detent.
     pub pan: Rect,
     /// The fader's whole travel — the groove the handle slides in, and the
@@ -1016,6 +1021,16 @@ fn strip_layout(
     let row = metrics.row_height.min(inner.height.max(0.0));
 
     let (name, rest) = inner.split_top(row);
+    // The grip, a square at the name row's left end: inside the name rather
+    // than taken off it, because a strip is 76 wide and the name is the
+    // rename target. Asked before the name in `mixer_hit`. The master is
+    // pinned and has none.
+    let grip = if strip.is_master {
+        Rect::ZERO
+    } else {
+        let side = STRIP_GRIP_WIDTH.min(name.height).min(name.width / 3.0);
+        Rect::new(name.x, name.y + (name.height - side) / 2.0, side, side).clamped()
+    };
     // The "fed by" caption, off the top of what is left — only while the
     // strip is tall enough that the fader keeps its travel.
     let fed_height = if rest.height >= FED_HEIGHT + MIN_STRIP_FOR_FED {
@@ -1104,6 +1119,7 @@ fn strip_layout(
         index,
         frame,
         name,
+        grip,
         pan,
         fader,
         handle,
@@ -1167,6 +1183,8 @@ pub enum MixerHit {
     Pan(usize),
     Mute(usize),
     Solo(usize),
+    /// The strip's grip: carried along the row to reorder.
+    Grip(usize),
     /// The `+` column past the last strip.
     AddTrack,
     /// Something in the track-options column.
@@ -1347,6 +1365,7 @@ impl MixerHit {
             Self::Mute(_) => "Silence this track",
             Self::Solo(_) => "Hear only this track and what feeds it",
             Self::AddTrack => "Add a mixer track",
+            Self::Grip(_) => "Drag to move this track along the mixer",
             Self::BaySeam => "Drag to give the patch cables more or less room",
             Self::Options(what) => what.tip(),
             Self::Nothing => return None,
@@ -1482,6 +1501,9 @@ pub fn mixer_hit(layout: &MixerLayout, x: f32, y: f32) -> MixerHit {
         }
         if strip.fader.contains(x, y) {
             return MixerHit::Fader(strip.index);
+        }
+        if !strip.grip.is_empty() && strip.grip.contains(x, y) {
+            return MixerHit::Grip(strip.index);
         }
         if strip.name.contains(x, y) {
             return MixerHit::Name(strip.index);

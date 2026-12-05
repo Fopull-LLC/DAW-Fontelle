@@ -6508,13 +6508,34 @@ fn draw_mixer_strip(
         }
     }
 
+    // The grip a strip is carried by: three dots at the name's left end,
+    // brighter under the pointer — the cue that the row can be reordered.
+    if !layout.grip.is_empty() {
+        let lit = hovering(MixerHit::Grip(layout.index));
+        let cx = layout.grip.x + layout.grip.width / 2.0;
+        let cy = layout.grip.y + layout.grip.height / 2.0;
+        for dy in [-3.5, 0.0, 3.5] {
+            fill_rect_rounded(
+                scene,
+                Rect::new(cx - 1.0, cy + dy - 1.0, 2.0, 2.0),
+                1.0,
+                if lit { p.text } else { p.text_muted },
+            );
+        }
+    }
+    // The name starts past the grip.
+    let name_x = if layout.grip.is_empty() {
+        layout.name.x
+    } else {
+        layout.grip.right()
+    };
     let renaming = chrome.renaming == Some(layout.index);
     if let Some(text) = labels_get(labels, &strip.name) {
         draw_text_clipped(
             scene,
             text,
             layout.name,
-            layout.name.x + 2.0,
+            name_x + 2.0,
             layout.name.y + (layout.name.height - text.height) / 2.0,
             if renaming || hovering(MixerHit::Name(layout.index)) {
                 p.text
@@ -6547,7 +6568,7 @@ fn draw_mixer_strip(
             scene,
             theme,
             layout.name,
-            layout.name.x + 3.0,
+            name_x + 3.0,
             width,
             chrome.rename,
         );

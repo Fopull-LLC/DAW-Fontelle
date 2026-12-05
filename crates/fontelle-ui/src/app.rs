@@ -12525,6 +12525,14 @@ impl WindowApp {
             return;
         }
         match mixer_hit(&self.mixer, x, y) {
+            // Picked up by its grip: carried, never renamed, let go where it
+            // should stand — the carry a press on the name already was.
+            MixerHit::Grip(strip) => {
+                if strip != self.selected_track {
+                    self.select_track(strip);
+                }
+                self.pick_up_strip(strip, x, false);
+            }
             // The track you are leveling is the track you are working on:
             // a fader or pan press selects its strip too, so the options
             // column never shows one track while you mix another.

@@ -693,3 +693,48 @@ fn the_master_is_never_duplicated_moved_or_deleted() {
     }
     assert!(rows.iter().any(|(r, _)| *r == TrackMenuRow::Rename));
 }
+
+// --------------------------------------------------- the strip's grip ---
+//
+// > *"can you make it also so you can drag and reorder mixer tracks by a drag
+// > grab point ?"* (Ty, 2026-12-05)
+//
+// A strip could already be carried by its name or its body, and nothing on it
+// said so. The grip is the handle that says it.
+
+#[test]
+fn every_track_but_the_master_has_a_grip_on_its_name_row() {
+    let l = mixer_layout(body(), &theme().metrics, &strips(3), 0);
+    for s in &l.strips {
+        assert!(!s.grip.is_empty(), "strip {} has a grip", s.index);
+        assert!(
+            s.grip.x >= s.frame.x && s.grip.right() <= s.frame.right(),
+            "inside its strip"
+        );
+        assert!(
+            s.grip.y >= s.name.y - 0.5 && s.grip.bottom() <= s.name.bottom() + 0.5,
+            "on the name row"
+        );
+    }
+    assert!(
+        l.master.as_ref().unwrap().grip.is_empty(),
+        "the master is pinned; it has nothing to carry it by"
+    );
+}
+
+#[test]
+fn the_grip_answers_for_itself_and_the_name_keeps_the_rest_of_its_row() {
+    let l = mixer_layout(body(), &theme().metrics, &strips(3), 0);
+    for s in &l.strips {
+        let (x, y) = (
+            s.grip.x + s.grip.width / 2.0,
+            s.grip.y + s.grip.height / 2.0,
+        );
+        assert_eq!(mixer_hit(&l, x, y), MixerHit::Grip(s.index));
+        let (x, y) = (
+            s.name.x + s.name.width / 2.0,
+            s.name.y + s.name.height / 2.0,
+        );
+        assert_eq!(mixer_hit(&l, x, y), MixerHit::Name(s.index));
+    }
+}

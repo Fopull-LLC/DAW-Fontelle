@@ -636,6 +636,31 @@ impl Windowless {
         self.app.marker = sample;
     }
 
+    /// The editor column's Mixer tab, as its tab shows it.
+    pub fn show_mixer(&mut self) {
+        self.app.show_tab(crate::layout::EditorTab::Mixer);
+        self.settle();
+    }
+
+    /// Mixer strip `strip`'s grip, when its strip is on screen.
+    pub fn mixer_grip(&self, strip: usize) -> Option<Rect> {
+        self.app
+            .mixer
+            .strips
+            .iter()
+            .find(|s| s.index == strip)
+            .map(|s| s.grip)
+    }
+
+    /// The mixer's strips, left to right, by name.
+    pub fn mixer_names(&self) -> Vec<String> {
+        self.app
+            .mixer_strips
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
     /// Mixer strip `strip`'s fader as the window draws it, in dB.
     pub fn mixer_strip_gain_db(&self, strip: usize) -> Option<f32> {
         self.app.mixer_strips.get(strip).map(|s| s.gain_db)
