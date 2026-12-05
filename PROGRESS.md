@@ -21,7 +21,7 @@ codebase that cost real time to rediscover.
 
 **2026-12-04/05 — the board's #51–#64 (the filter stack and the SoundFont
 player suite among them), Stretch mode, left edges, the beta invite, the
-interface scale (not released).** Ty filed #51–#62 on
+interface scale — released as 0.36.0-beta.1.** Ty filed #51–#62 on
 the issue board (relayed by agent W), and asked in session for a one-time
 beta invitation, left-edge clip drags, and *"i just want the process of
 audio editing to feel much more intuitive currently it feels like i'm
