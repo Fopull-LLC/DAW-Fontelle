@@ -114,6 +114,12 @@ enum Drag {
         to: u32,
         was: bool,
     },
+    /// A key change's flag, held the same way (board report #59).
+    KeyFlag {
+        from: u32,
+        to: u32,
+        was: bool,
+    },
     /// Selecting text in the notepad's page by dragging across it.
     NotepadSelect,
     /// A tool dialog held by its title: `dx, dy` is where in it the pointer
@@ -900,6 +906,12 @@ enum MenuTarget {
         address: fontelle_types::ParamAddress,
         name: String,
     },
+    /// Any other knob's *Type value…* (board report #58): a prompt beside
+    /// it, seeded with its read-out, for the knob whose menu it came from.
+    TypeKnob {
+        knob: Box<MenuTarget>,
+        name: String,
+    },
     /// The wavetable editor's formula (§4.3): a name prompt seeded with the
     /// last one, applied to the frame under layer `layer`'s position.
     WaveFormula {
@@ -972,7 +984,7 @@ impl MenuTarget {
             Self::TrackPresetNewCategory(_) => "New shelf",
             Self::DevicePresetName(_) => "Preset name",
             Self::DevicePresetNewCategory(_) => "New category",
-            Self::TypeValue { .. } => "Value",
+            Self::TypeValue { .. } | Self::TypeKnob { .. } => "Value",
             Self::WaveFormula { .. } => "Formula",
             Self::ClipName(_) => "Clip name",
             _ => return None,
@@ -996,6 +1008,7 @@ impl MenuTarget {
         match self {
             Self::InstrumentParam { .. } => Some(EditorKind::Instrument),
             Self::InsertParam { .. } => Some(EditorKind::Effect),
+            Self::TypeKnob { knob, .. } => knob.editor_window(),
             Self::AudioRow(_) | Self::AudioKnob(_) => Some(EditorKind::AudioClip),
             Self::ParamChoice { editor, .. } => Some(*editor),
             // Every one of these is opened from a bar in an editor window's
@@ -1506,6 +1519,14 @@ pub struct WindowApp {
     /// dragged out of the file manager reaches the window there, since winit
     /// has no drag-and-drop on that backend. See [`crate::file_drag`].
     file_drag: Option<crate::file_drag::FileDrag>,
+    /// The settings' Interface scale (board report #55): how many of the
+    /// display's points one of the window's takes. Multiplied into every
+    /// device scale factor, so the window draws larger without anything
+    /// in it knowing.
+    interface_zoom: f64,
+    /// A windowless test's surface, in pixels, and its display's scale — what
+    /// a change of the interface scale lays the window out again from.
+    windowless_surface: Option<(u32, u32, f64)>,
     /// A file from the desktop in the air over one of the windows. Carried
     /// the way a browser row is ([`Self::carried`]), so the mark and the chip
     /// say where it will land before it does.
@@ -1561,12 +1582,13 @@ pub struct WindowApp {
     /// that read time (`now_s`).
     test_clock: Option<f64>,
     /// Where the rack, the browser's files and its presets are *seen*, in
-    /// rows — gliding to the row each is scrolled to after a notch of the
-    /// wheel (`wheeled`), landing at once after anything else.
-    rack_glide: crate::canvas::ListGlide,
-    file_glide: crate::canvas::ListGlide,
-    preset_glide: crate::canvas::ListGlide,
-    /// Rack, files, presets: the wheel moved it, so it glides.
+    /// points down each list — springs, as the pages have (Ty, 2026-11-13:
+    /// *"it scrolls in like rigit steps and then doesnt spring when you go
+    /// over"*): a notch glides, a touchpad follows the fingers, and either
+    /// gives past an end. At rest on the row each is scrolled to; driven
+    /// only while the wheel or a touchpad moved it (`wheeled`).
+    list_springs: [crate::canvas::SpringScroll; 3],
+    /// Rack, files, presets: the wheel or a touchpad is moving it.
     wheeled: [bool; 3],
     /// A touchpad's pan of the arrangement or the roll, for its coast.
     pan: crate::canvas::PanCoast,
@@ -1913,6 +1935,8 @@ pub struct WindowApp {
     /// chain. `None` closes the tab — a tab for a thing that is not there is a
     /// tab that does nothing when clicked.
     open_insert: Option<(usize, usize)>,
+    /// The `editor_shape` the open editor windows were last fitted for.
+    editor_shape_fitted: Option<u64>,
     /// That insert's parameters, read with the rest of the studio's lists
     /// rather than once a frame.
     eq: Option<fontelle_types::EqConfig>,
@@ -1927,7 +1951,15 @@ pub struct WindowApp {
     /// A Master insert's loudness strip, while its window is open, and where
     /// it is drawn (`canvas::master_meter`).
     master_meter: Option<crate::canvas::MasterMeterView>,
-    master_meter_rect: crate::layout::Rect,
+    /// Where the deck's parts are (`canvas::master_layout`).
+    master_deck: crate::canvas::MasterDeckLayout,
+    /// The loudness over the last half minute, and when it was last read.
+    master_history: crate::canvas::MasterHistory,
+    master_history_at: Option<std::time::Instant>,
+    /// The pointer is on the deck's Measure button.
+    hover_measure: bool,
+    /// The playhead the automated knobs were last turned for.
+    automation_followed: Option<fontelle_types::Sample>,
     /// The most the ceiling held lately, and when — see `tick_master_meter`.
     master_ceiling_held: Option<(f32, std::time::Instant)>,
     /// The pitch corrector's window, when the open insert is one
@@ -2170,6 +2202,11 @@ pub struct WindowApp {
     /// The signature change chosen on the ruler, by its bar: what the
     /// signature box edits while one is.
     meter_selected: Option<u32>,
+    /// Where the key changes, read with the rest of the studio.
+    key_changes: Vec<fontelle_types::KeyChange>,
+    /// The key change chosen on the ruler, by its bar: what the roll's key
+    /// boxes edit while one is (board report #59).
+    key_selected: Option<u32>,
     /// A cable knob being turned: where the press was, and the level then.
     /// Here rather than on `Drag`, which is compared, for the reason
     /// `MenuScroll` gives.
@@ -2656,6 +2693,10 @@ struct OpenAudioClip {
     sample_rate: u32,
 }
 
+/// An editor window's size and least size, in points before the interface
+/// scale.
+type EditorSizes = ((u32, u32), (u32, u32));
+
 struct Editor {
     kind: EditorKind,
     window: Arc<Window>,
@@ -2671,6 +2712,12 @@ struct Editor {
     /// the others until it has been drawn once — see [`WindowApp::raise_editor`].
     /// Cleared on its next frame, which puts it back to an ordinary window.
     pinned: bool,
+    /// The size and least size it was last fitted to, in points before the
+    /// interface scale: what `editor_open_size` said for what it showed
+    /// then. When that answer changes — the window pointed at another
+    /// insert, another channel selected — the window is refitted; while it
+    /// stays the same, a size the user dragged it to is theirs.
+    fitted: EditorSizes,
 }
 
 impl WindowApp {
@@ -2712,9 +2759,7 @@ impl WindowApp {
             settings_place_read: false,
             page_spring: crate::canvas::SpringScroll::default(),
             test_clock: None,
-            rack_glide: crate::canvas::ListGlide::default(),
-            file_glide: crate::canvas::ListGlide::default(),
-            preset_glide: crate::canvas::ListGlide::default(),
+            list_springs: [crate::canvas::SpringScroll::default(); 3],
             wheeled: [false; 3],
             pan: crate::canvas::PanCoast::default(),
             pan_target: PanTarget::Timeline,
@@ -2732,6 +2777,8 @@ impl WindowApp {
             activation: None,
             activation_tried: false,
             file_drag: None,
+            interface_zoom: 1.0,
+            windowless_surface: None,
             hovering: None,
             carry_length: None,
             carry_length_for: None,
@@ -2874,6 +2921,7 @@ impl WindowApp {
                 ..Default::default()
             },
             open_insert: None,
+            editor_shape_fitted: None,
             eq: None,
             eq_layout: crate::canvas::eq_layout(
                 layout.panel.body,
@@ -2882,7 +2930,11 @@ impl WindowApp {
             ),
             insert_view: None,
             master_meter: None,
-            master_meter_rect: crate::layout::Rect::ZERO,
+            master_deck: crate::canvas::MasterDeckLayout::default(),
+            master_history: crate::canvas::MasterHistory::default(),
+            master_history_at: None,
+            hover_measure: false,
+            automation_followed: None,
             master_ceiling_held: None,
             insert_layout: InstrumentLayout {
                 name: crate::layout::Rect::ZERO,
@@ -3004,6 +3056,8 @@ impl WindowApp {
             lane_set: Vec::new(),
             meter: fontelle_types::Meter::constant(4),
             meter_selected: None,
+            key_changes: Vec::new(),
+            key_selected: None,
             fed_by: Vec::new(),
             selected_track: 0,
             track_output: None,
@@ -3159,6 +3213,9 @@ impl WindowApp {
 
     /// Puts the start menu up and starts the update check.
     fn open_welcome(&mut self) {
+        // A card up before the start menu came waits behind it, as one that
+        // comes due under it does (`refresh_studio`).
+        self.session_question = None;
         let font = &self.options.theme.font;
         // In the theme's display face, where it has one.
         let big = crate::theme::FontTokens {
@@ -3440,6 +3497,15 @@ impl WindowApp {
             doc.start_menu_left();
         }
         self.welcome = None;
+        // What waited behind the start menu comes up now: nothing about the
+        // song changed, so `refresh_studio` would not look again.
+        if self.session_question.is_none()
+            && let Some(doc) = &self.options.document
+            && let Some(question) = doc.session_question()
+        {
+            self.session_question_shown = Some(std::time::Instant::now());
+            self.session_question = Some(question);
+        }
         self.refresh_title();
         self.tree.invalidate_rect(self.layout.window);
         self.update_cursor();
@@ -3565,6 +3631,10 @@ impl WindowApp {
                 doc.open_url(crate::support::SUPPORT_URL_FOOTER);
                 Ok(false)
             }
+            WelcomeHit::ReportIssue => {
+                doc.open_url(crate::support::REPORT_URL_FOOTER);
+                Ok(false)
+            }
             WelcomeHit::WhatsNew => {
                 doc.open_url(&crate::support::whats_new_url(
                     &self.options.version,
@@ -3649,6 +3719,41 @@ impl WindowApp {
     }
 
     /// Recomputes the geometry for a new size and marks everything dirty.
+    /// A point the compositor or the X server gave in the display's own
+    /// points, in the window's — the interface scale taken off
+    /// (board report #55).
+    fn unzoomed(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let zoom = self.interface_zoom as f32;
+        (x / zoom, y / zoom)
+    }
+
+    /// The settings' Interface scale, followed: when it changed, every
+    /// window is laid out again at the new size of a point.
+    fn follow_interface_scale(&mut self) {
+        let Some(doc) = &self.options.document else {
+            return;
+        };
+        let zoom = f64::from(doc.interface_scale());
+        if !zoom.is_finite() || zoom <= 0.0 || (zoom - self.interface_zoom).abs() < 1e-6 {
+            return;
+        }
+        self.interface_zoom = zoom;
+        self.resize_from_window();
+        for index in 0..self.editors.len() {
+            let editor = &self.editors[index];
+            let size = editor.window.inner_size();
+            let scale = (editor.window.scale_factor() * zoom) as f32;
+            let panel = editor_window_layout(
+                size.width as f32 / scale,
+                size.height as f32 / scale,
+                &self.options.theme.metrics,
+            );
+            self.editors[index].panel = panel;
+            self.editors[index].window.request_redraw();
+        }
+        self.relayout_editors();
+    }
+
     fn resize(&mut self, width: u32, height: u32, scale: f64) {
         let logical = (width as f64 / scale, height as f64 / scale);
         self.layout = window_layout_with(
@@ -3822,7 +3927,7 @@ impl WindowApp {
                 &self.options.theme,
                 &uses,
                 [live.surface.config.width, live.surface.config.height],
-                live.window.scale_factor() as f32,
+                (live.window.scale_factor() * self.interface_zoom) as f32,
                 self.motion.scale,
                 &frame,
             );
@@ -4000,6 +4105,7 @@ impl WindowApp {
                     toolbar: self.timeline_bar.clone(),
                     tool: self.timeline.tool(),
                     stretch: self.timeline.stretch(),
+                    stretch_mode: self.timeline.stretch_mode(),
                     hover: self.hover_timeline,
                     hover_clip: self.hover_clip,
                     fading: self.timeline.fading(),
@@ -4020,9 +4126,15 @@ impl WindowApp {
                     meter: &self.meter,
                     meter_selected: self.meter_selected,
                     meter_moving: match self.drag {
-                        Drag::MeterFlag { from, to, .. } if from != to => Some(to),
+                        Drag::MeterFlag { from, to, .. } | Drag::KeyFlag { from, to, .. }
+                            if from != to =>
+                        {
+                            Some(to)
+                        }
                         _ => None,
                     },
+                    key_changes: &self.key_changes,
+                    key_selected: self.key_selected,
                     also_selected: &self.lane_set,
                     ghost,
                     captions: &self.clip_captions,
@@ -4233,7 +4345,7 @@ impl WindowApp {
         // In points until here; the surface is in pixels.
         let frame = crate::render::for_surface(
             &self.scene,
-            live.window.scale_factor(),
+            live.window.scale_factor() * self.interface_zoom,
             &mut self.surface_scene,
         );
         if let Err(e) = renderer.render_to_texture(
@@ -4345,6 +4457,7 @@ impl WindowApp {
     /// view *and* the meter state, because a meter still falling after the
     /// last note is something moving even though the transport is not.
     fn tick(&mut self) {
+        self.follow_automation(false);
         self.poll_welcome();
         self.poll_job();
         self.poll_update_restart();
@@ -4738,9 +4851,11 @@ impl WindowApp {
             // A curve is dragged in both directions at once, so neither
             // resize cursor is the truth: a hand is.
             Drag::DisgustingBeatCurve | Drag::DisgustingBeatScene(_) => Some(Pointer::Grabbing),
-            Drag::RollRuler | Drag::BarRuler | Drag::TimelineRuler | Drag::MeterFlag { .. } => {
-                Some(Pointer::Grabbing)
-            }
+            Drag::RollRuler
+            | Drag::BarRuler
+            | Drag::TimelineRuler
+            | Drag::MeterFlag { .. }
+            | Drag::KeyFlag { .. } => Some(Pointer::Grabbing),
             Drag::NotepadSelect | Drag::FieldSelect => Some(Pointer::Text),
             Drag::MenuScroll
             | Drag::ListScroll(_)
@@ -5386,6 +5501,9 @@ impl ApplicationHandler for WindowApp {
         }
         self.started = std::time::Instant::now();
         self.build_cursors(event_loop);
+        if let Some(doc) = &self.options.document {
+            self.interface_zoom = f64::from(doc.interface_scale()).clamp(0.5, 3.0);
+        }
 
         let (icon_w, icon_h, icon_rgba) = crate::branding::window_icon();
         let attributes = Window::default_attributes()
@@ -5406,10 +5524,21 @@ impl ApplicationHandler for WindowApp {
             APP_ID,
             APP_ID,
         );
-        let attributes = attributes.with_inner_size(winit::dpi::LogicalSize::new(
-            self.options.size.0,
-            self.options.size.1,
-        ));
+        // At the interface scale, and never larger than the screen it opens
+        // on: 1280 points at 150 % is wider than a laptop's display, and a
+        // window that opens off the edge has its corner out of reach.
+        let (mut w, mut h) = (
+            f64::from(self.options.size.0) * self.interface_zoom,
+            f64::from(self.options.size.1) * self.interface_zoom,
+        );
+        if let Some(monitor) = event_loop.primary_monitor() {
+            let scale = monitor.scale_factor().max(0.1);
+            let room = monitor.size();
+            w = w.min(f64::from(room.width) / scale * 0.92);
+            h = h.min(f64::from(room.height) / scale * 0.92);
+        }
+        let attributes =
+            attributes.with_inner_size(winit::dpi::LogicalSize::new(w.max(320.0), h.max(240.0)));
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -5463,7 +5592,7 @@ impl ApplicationHandler for WindowApp {
             }
         }
 
-        let scale = window.scale_factor();
+        let scale = window.scale_factor() * self.interface_zoom;
         // Bound now rather than on first use: a drag that arrives before the
         // device exists is a drag the compositor never offers this process.
         self.file_drag = crate::file_drag::FileDrag::open(&window);
@@ -5523,7 +5652,7 @@ impl ApplicationHandler for WindowApp {
                 let Some(live) = &mut self.live else { return };
                 let (w, h) = (size.width.max(1), size.height.max(1));
                 self.context.resize_surface(&mut live.surface, w, h);
-                let scale = live.window.scale_factor();
+                let scale = live.window.scale_factor() * self.interface_zoom;
                 self.resize(w, h, scale);
                 if let Some(live) = &self.live {
                     live.window.request_redraw();
@@ -5533,7 +5662,11 @@ impl ApplicationHandler for WindowApp {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let Some(live) = &self.live else { return };
                 let size = live.window.inner_size();
-                self.resize(size.width.max(1), size.height.max(1), scale_factor);
+                self.resize(
+                    size.width.max(1),
+                    size.height.max(1),
+                    scale_factor * self.interface_zoom,
+                );
                 if let Some(live) = &self.live {
                     live.window.request_redraw();
                 }
@@ -5542,7 +5675,7 @@ impl ApplicationHandler for WindowApp {
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(live) = &self.live else { return };
                 // Logical pixels, because that is what the layout is in.
-                let scale = live.window.scale_factor();
+                let scale = live.window.scale_factor() * self.interface_zoom;
                 self.pointer_moved((position.x / scale) as f32, (position.y / scale) as f32);
             }
 
@@ -5751,6 +5884,13 @@ impl ApplicationHandler for WindowApp {
         // create it with. First, so an editor opened by the press that just
         // ran is on screen this pass rather than next.
         self.create_pending_editors(event_loop);
+        // And any window whose contents changed shape since: one effect
+        // window serves every insert and one instrument window every
+        // channel, so a Reverb's window pointed at DisgustingBeat has to
+        // become DisgustingBeat's size (Ty, 2026-12-04: *"plugins like
+        // disgusting beat or flopsynth can also just open up way too small
+        // or squished"*).
+        self.fit_open_editors();
         // The activation helper's own pointer and keyboard hear every input
         // event; handled once a pass so the serial a token carries is the
         // click that just happened, and the queue never grows unread.
@@ -5871,26 +6011,61 @@ impl WindowApp {
         self.redraw_editor(EditorKind::Effect);
     }
 
+    /// How big the audio clip window opens: its default width, and tall
+    /// enough for every row of the panel under the header — the filter at
+    /// the bottom was cut off at the old fixed 560 and nobody knew it was
+    /// there. Never taller than `EFFECT_WINDOW_TALLEST`.
+    fn audio_window_size(&self) -> (u32, u32) {
+        let m = &self.options.theme.metrics;
+        let (w, h) = EditorKind::AudioClip.default_size();
+        let probe = editor_window_layout(w as f32, h as f32, m);
+        let chrome = h as f32 - probe.body.height;
+        let content = crate::canvas::audio_editor_content_height(
+            probe.body.width,
+            m,
+            crate::canvas::AUDIO_ROWS.len(),
+        );
+        let tall = (content + chrome).ceil() as u32;
+        (w, tall.clamp(h, EFFECT_WINDOW_TALLEST))
+    }
+
     /// How big the effect window opens for the grid of knobs in it: tall
     /// enough for all of them and, on a Master, its loudness strip.
     pub(crate) fn knob_grid_size(&self) -> Option<(u32, u32)> {
         let view = self.insert_view.as_ref()?;
+        // A Master is its own shape: as wide as three stages, as tall as
+        // the deck and every card.
+        if self.master_meter.is_some() {
+            return Some(crate::canvas::master_window_size(
+                &self.options.theme.metrics,
+                view,
+            ));
+        }
         let (w, h) = EditorKind::Effect.default_size();
-        let mut probe = crate::canvas::instrument_layout(
+        let probe = crate::canvas::instrument_layout(
             crate::layout::Rect::new(0.0, 0.0, w as f32 - 16.0, 10_000.0),
             &self.options.theme.metrics,
             view,
         );
-        if self.master_meter.is_some() {
-            crate::canvas::master_meter_room(&mut probe);
-        }
         let tall = (probe.content_height + EFFECT_WINDOW_CHROME).ceil() as u32;
         Some((w, tall.clamp(h, EFFECT_WINDOW_TALLEST)))
     }
 
-    /// One frame of a Master's loudness strip: read it, and redraw only
-    /// when what it says has changed — a number that is the same to the
-    /// tenth is not worth a frame.
+    /// Measures the song for its Masters beside the window, and says so.
+    fn measure_song(&mut self) {
+        let Some(doc) = &mut self.options.document else {
+            return;
+        };
+        self.status = match doc.begin_measure_song() {
+            Ok(said) | Err(said) => said,
+        };
+        self.redraw_editor(EditorKind::Effect);
+        self.request_redraw_if_dirty();
+    }
+
+    /// One frame of a Master's window: read it, keep the graph's half
+    /// minute ten times a second, and redraw only when something on it
+    /// changed — a number the same to the tenth is not worth a frame.
     fn tick_master_meter(&mut self) {
         let Some((strip, slot)) = self.open_insert else {
             return;
@@ -5901,8 +6076,9 @@ impl WindowApp {
         let Some(mut reading) = doc.master_insert_meter(strip, slot) else {
             return;
         };
-        // The ceiling's most-held is taken by each read, so a squash between
-        // two frames would flash for one; it is held for a second instead.
+        // The ceiling's most-held and the peak are taken by each read, so a
+        // squash between two frames would flash for one; each is held for a
+        // second instead.
         let now = std::time::Instant::now();
         match self.master_ceiling_held {
             Some((held, at))
@@ -5912,11 +6088,32 @@ impl WindowApp {
             }
             _ => self.master_ceiling_held = Some((reading.reduction_db, now)),
         }
+        if let Some(old) = self.master_meter
+            && old.peak_db > reading.peak_db
+        {
+            // Falls back slowly, like a peak meter's: 20 dB a second.
+            reading.peak_db = reading.peak_db.max(old.peak_db - 20.0 / 60.0);
+        }
+        let mut changed = false;
+        let due = self
+            .master_history_at
+            .is_none_or(|at| now.duration_since(at).as_secs_f32() >= 0.1);
+        if due {
+            self.master_history_at = Some(now);
+            // Silence that has always been silence is not worth a line.
+            let heard = reading.short_term_lufs > -60.0
+                || self.master_meter.is_some_and(|m| m.short_term_lufs > -60.0);
+            if heard {
+                self.master_history
+                    .push(reading.short_term_lufs, reading.momentary_lufs);
+                changed = true;
+            }
+        }
         let said = self
             .master_meter
             .as_ref()
-            .map(crate::canvas::master_meter_cells);
-        if said != Some(crate::canvas::master_meter_cells(&reading)) {
+            .map(crate::canvas::master_strings);
+        if changed || said != Some(crate::canvas::master_strings(&reading)) {
             self.master_meter = Some(reading);
             self.redraw_editor(EditorKind::Effect);
         }
@@ -6159,6 +6356,88 @@ impl WindowApp {
         }
     }
 
+    /// Refits every open editor window whose contents now want a different
+    /// size from the one it was fitted to: the least it may be first, so the
+    /// request is never under it, then the size itself.
+    ///
+    /// Measured only when what the windows show has changed shape
+    /// (`editor_shape`): this runs every pass of the loop, and a pointer
+    /// stream of a thousand moves a second is a thousand passes — the knob
+    /// marks re-asked per motion were once the whole of a drag's stutter.
+    fn fit_open_editors(&mut self) {
+        if self.editors.is_empty() {
+            return;
+        }
+        let shape = self.editor_shape();
+        if self.editor_shape_fitted == Some(shape) {
+            return;
+        }
+        self.editor_shape_fitted = Some(shape);
+        let wanted: Vec<(usize, EditorSizes)> = self
+            .editors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let now = self.editor_open_size(e.kind);
+                (now != e.fitted).then_some((i, now))
+            })
+            .collect();
+        let zoom = self.interface_zoom;
+        for (i, ((w, h), (min_w, min_h))) in wanted {
+            let Some(editor) = self.editors.get_mut(i) else {
+                continue;
+            };
+            editor.fitted = ((w, h), (min_w, min_h));
+            let points = |a: u32, b: u32| {
+                winit::dpi::LogicalSize::new(f64::from(a) * zoom, f64::from(b) * zoom)
+            };
+            editor.window.set_min_inner_size(Some(points(min_w, min_h)));
+            let _ = editor.window.request_inner_size(points(w, h));
+            editor.window.request_redraw();
+        }
+    }
+
+    /// A fingerprint of what decides the editor windows' sizes: which
+    /// insert and channel they show, which designed window is up, its scale,
+    /// and how many knobs a grid has.
+    fn editor_shape(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let knobs = |view: Option<&InstrumentView>| {
+            view.map(|v| {
+                (
+                    v.groups.len(),
+                    v.groups.iter().map(|g| g.params.len()).sum::<usize>(),
+                    v.keys.len(),
+                )
+            })
+        };
+        (
+            self.open_insert,
+            self.selected_channel,
+            self.flopsynth.as_ref().map(|v| v.scale.to_bits()),
+            self.singer_panel.is_some(),
+            self.tune.is_some(),
+            self.notepad.is_some(),
+            self.disgusting_beat.is_some(),
+            self.master_meter.is_some(),
+            self.eq.is_some(),
+        )
+            .hash(&mut h);
+        (
+            self.analyze_state.scale.to_bits(),
+            self.audio_clip.as_ref().map(|open| open.id),
+            knobs(self.insert_view.as_ref()),
+            knobs(self.instrument.as_ref()),
+            self.editors
+                .iter()
+                .map(|e| e.kind as u8)
+                .collect::<Vec<_>>(),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
     /// Creates whatever `open_editor` has queued. Called from the one place
     /// with an event loop in hand and nothing else to do.
     fn create_pending_editors(&mut self, event_loop: &ActiveEventLoop) {
@@ -6175,11 +6454,11 @@ impl WindowApp {
         }
     }
 
-    fn create_editor(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        kind: EditorKind,
-    ) -> Result<(), String> {
+    /// What an editor window of `kind` opens at, and the least it may be
+    /// dragged to, in points before the interface scale — decided by what is
+    /// in it now. The same answer a window already open is refitted to when
+    /// what it shows changes (`fit_open_editors`).
+    pub(crate) fn editor_open_size(&self, kind: EditorKind) -> EditorSizes {
         // Flopsynth's window is a different shape from the knob grid's, and
         // which one opens is decided by what is on the channel rather than by
         // the editor's kind — see `layout::FLOPSYNTH_SIZE`.
@@ -6224,6 +6503,7 @@ impl WindowApp {
             (_, true, _, _) => crate::layout::TUNE_SIZE,
             (_, _, true, _) => crate::layout::NOTEPAD_SIZE,
             (_, _, _, true) => crate::layout::DISGUSTING_BEAT_SIZE,
+            _ if kind == EditorKind::AudioClip => self.audio_window_size(),
             _ => knob_grid.unwrap_or_else(|| kind.default_size()),
         };
         let (min_w, min_h) = match (flop_size, tune, disgusting_beat) {
@@ -6246,10 +6526,28 @@ impl WindowApp {
         } else {
             ((w, h), (min_w, min_h))
         };
+        ((w, h), (min_w, min_h))
+    }
+
+    fn create_editor(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: EditorKind,
+    ) -> Result<(), String> {
+        let ((w, h), (min_w, min_h)) = self.editor_open_size(kind);
+        // Points at the interface scale: a window laid out for 600 points
+        // opens 750 wide at 125 %, so what is in it fits (board report #55).
+        let zoom = self.interface_zoom;
         let attributes = Window::default_attributes()
             .with_title(self.editor_title(kind))
-            .with_inner_size(winit::dpi::LogicalSize::new(w, h))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(min_w, min_h));
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                f64::from(w) * zoom,
+                f64::from(h) * zoom,
+            ))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(
+                f64::from(min_w) * zoom,
+                f64::from(min_h) * zoom,
+            ));
         // **A token, taken now, while the studio is still the window the
         // user is looking at**, in the form winit and the protocol both
         // understand for a window being made. One is enough: a compositor
@@ -6306,7 +6604,7 @@ impl WindowApp {
 
         let title = self.editor_title(kind);
         let title = self.text.layout(&title, &self.options.theme.font, None);
-        let scale = window.scale_factor() as f32;
+        let scale = (window.scale_factor() * self.interface_zoom) as f32;
         let panel = editor_window_layout(
             physical.width as f32 / scale,
             physical.height as f32 / scale,
@@ -6320,6 +6618,7 @@ impl WindowApp {
             title,
             scene: Scene::new(),
             pinned: false,
+            fitted: ((w, h), (min_w, min_h)),
         });
         self.relayout_editors();
         if let Some(editor) = self.editors.last() {
@@ -6508,13 +6807,15 @@ impl WindowApp {
                             content_height: 0.0,
                         },
                     };
-                    // A Master's loudness strip, under its name.
-                    self.master_meter_rect =
-                        if self.insert_view.is_some() && self.master_meter.is_some() {
-                            crate::canvas::master_meter_room(&mut self.insert_layout)
-                        } else {
-                            crate::layout::Rect::ZERO
-                        };
+                    // A Master lays its own knobs out, under its deck.
+                    self.master_deck = match (&self.insert_view, self.master_meter) {
+                        (Some(view), Some(_)) => {
+                            let (layout, deck) = crate::canvas::master_layout(body, &m, view);
+                            self.insert_layout = layout;
+                            deck
+                        }
+                        _ => crate::canvas::MasterDeckLayout::default(),
+                    };
                     let config = self.eq.unwrap_or_default();
                     self.eq_layout = crate::canvas::eq_layout_for(body, &m, &config, self.eq_band);
                     self.eq_curve = crate::canvas::eq_curve_points(&self.eq_layout, &config);
@@ -6570,7 +6871,7 @@ impl WindowApp {
 
             WindowEvent::Resized(size) => {
                 let (w, h) = (size.width.max(1), size.height.max(1));
-                let scale = editor.window.scale_factor() as f32;
+                let scale = (editor.window.scale_factor() * self.interface_zoom) as f32;
                 let Some(editor) = self.editors.get_mut(index) else {
                     return;
                 };
@@ -6589,9 +6890,10 @@ impl WindowApp {
                 let Some(editor) = self.editors.get_mut(index) else {
                     return;
                 };
+                let scale = (scale_factor * self.interface_zoom) as f32;
                 editor.panel = editor_window_layout(
-                    size.width as f32 / scale_factor as f32,
-                    size.height as f32 / scale_factor as f32,
+                    size.width as f32 / scale,
+                    size.height as f32 / scale,
                     &self.options.theme.metrics,
                 );
                 editor.window.request_redraw();
@@ -6599,7 +6901,7 @@ impl WindowApp {
             }
 
             WindowEvent::CursorMoved { position, .. } => {
-                let scale = editor.window.scale_factor();
+                let scale = editor.window.scale_factor() * self.interface_zoom;
                 self.editor_pointer_moved(
                     kind,
                     (position.x / scale) as f32,
@@ -7221,6 +7523,12 @@ impl WindowApp {
             EditorKind::Effect if self.eq.is_none() => {
                 self.hover_param = instrument_hit(&self.insert_layout, x, y);
                 self.hover_key = crate::canvas::instrument_key_hit(&self.insert_layout, x, y);
+                let on_measure = self.master_meter.is_some()
+                    && crate::canvas::master_hit(&self.master_deck, x, y);
+                if on_measure != self.hover_measure {
+                    self.hover_measure = on_measure;
+                    self.redraw_editor(EditorKind::Effect);
+                }
             }
             EditorKind::Effect => {
                 let hit = crate::canvas::eq_hit(&self.eq_layout, x, y);
@@ -7266,8 +7574,10 @@ impl WindowApp {
                 && let Some(bounds) = self
                     .editors
                     .iter()
-                    .find(|e| e.kind == EditorKind::AudioClip)
-                    .map(|editor| editor.panel.body)
+                    .map(|e| (e.kind, e.panel.body))
+                    .chain(self.windowless.iter().copied())
+                    .find(|(kind, _)| *kind == EditorKind::AudioClip)
+                    .map(|(_, body)| body)
             {
                 self.open_menu(MenuTarget::AudioKnob(field), x, y, bounds);
                 self.redraw_editor(EditorKind::AudioClip);
@@ -7368,6 +7678,12 @@ impl WindowApp {
             .iter()
             .find(|e| e.kind == EditorKind::AudioClip)
             .map(|editor| editor.panel.body)
+            .or_else(|| {
+                self.windowless
+                    .iter()
+                    .find(|(kind, _)| *kind == EditorKind::AudioClip)
+                    .map(|(_, body)| *body)
+            })
         else {
             return;
         };
@@ -7644,9 +7960,13 @@ impl WindowApp {
                     active: self.insert_knob.map(|(which, _, _)| which),
                     hover_preset: self.hover_preset,
                     hover_key: self.hover_key,
-                    meter: self
-                        .master_meter
-                        .map(|meter| (self.master_meter_rect, meter)),
+                    meter: self.master_meter.map(|view| crate::render::MasterChrome {
+                        deck: self.master_deck.clone(),
+                        view,
+                        trace: self.master_history.trace(self.master_deck.graph),
+                        momentary: self.master_history.momentary(self.master_deck.graph),
+                        hover_measure: self.hover_measure,
+                    }),
                 })
             }
             EditorKind::Effect => {
@@ -7800,7 +8120,7 @@ impl WindowApp {
         // Points to pixels, as the studio's frame is.
         let frame = crate::render::for_surface(
             &editor.scene,
-            editor.window.scale_factor(),
+            editor.window.scale_factor() * self.interface_zoom,
             &mut self.surface_scene,
         );
         if renderer
@@ -7889,7 +8209,7 @@ impl WindowApp {
             self.layout.rack.body,
             m,
             self.channels.len(),
-            self.rack_glide.position(),
+            self.list_springs[0].position() / m.row_height.max(1.0),
         );
         if self.lane_style {
             self.rack = crate::canvas::without_route_chips(self.rack.clone());
@@ -7911,8 +8231,8 @@ impl WindowApp {
                 BrowserMode::Settings => self.settings.len(),
             },
             self.presets.len(),
-            self.file_glide.position(),
-            self.preset_glide.position(),
+            self.list_springs[1].position() / m.row_height.max(1.0),
+            self.list_springs[2].position() / m.row_height.max(1.0),
             self.browser_file_share,
         );
         self.sync_cables();
@@ -7994,6 +8314,7 @@ impl WindowApp {
     fn refresh_studio(&mut self) {
         self.refresh_status_line();
         self.refresh_theme();
+        self.follow_interface_scale();
         self.sync_roll_meter();
         if self
             .options
@@ -8054,7 +8375,14 @@ impl WindowApp {
         // A question the song itself raised — lane-style's stray clip, the
         // first new song's routing — arrives with the edit that raised it,
         // not only while a shared song is open (`read_session`).
-        let question = doc.session_question();
+        // Not over the start menu, which draws no card: a question that came
+        // due at launch took every click on it, invisibly (the beta
+        // invitation, seen on `:99`, 2026-12-04). It waits for the studio.
+        let question = if self.welcome.is_some() {
+            None
+        } else {
+            doc.session_question()
+        };
         if question != self.session_question {
             if question.is_some() && self.session_question.is_none() {
                 self.session_question_shown = Some(std::time::Instant::now());
@@ -8283,7 +8611,23 @@ impl WindowApp {
         self.tempo = doc.tempo();
         self.key_map = doc.key_map();
         self.key_style = doc.key_style();
-        self.song_key = doc.song_key();
+        self.key_changes = doc.key_changes();
+        // A change taken away is no longer chosen.
+        if let Some(bar) = self.key_selected
+            && !self.key_changes.iter().any(|c| c.bar == bar)
+        {
+            self.key_selected = None;
+        }
+        // The key the boxes show: the chosen change's, or the key where the
+        // open clip is.
+        self.song_key = match self.key_selected {
+            Some(bar) => self
+                .key_changes
+                .iter()
+                .find(|c| c.bar == bar)
+                .and_then(|c| c.key.clone()),
+            None => doc.song_key(),
+        };
         if let Some(key) = &self.song_key {
             self.key_root = key.root;
         }
@@ -8351,6 +8695,69 @@ impl WindowApp {
         self.tree.invalidate(PANEL);
         self.tree.invalidate(TIMELINE);
         self.ease_flop_arcs();
+        self.follow_automation(true);
+    }
+
+    /// Every automated knob on the open effect and instrument windows turned
+    /// to what its lane says at the playhead (board report #61). Asked when
+    /// the playhead has moved, or `always` after the views were read afresh
+    /// from the document. Only automated knobs are asked about, so a window
+    /// with none costs a comparison.
+    fn follow_automation(&mut self, always: bool) {
+        let at = self.view.position_sample;
+        if !always && self.automation_followed == Some(at) {
+            return;
+        }
+        self.automation_followed = Some(at);
+        let Some(doc) = &self.options.document else {
+            return;
+        };
+        let tick = doc.playhead_song_tick(at);
+        let mut moved = [false; 2];
+        for (which, view) in [self.insert_view.as_mut(), self.instrument.as_mut()]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(view) = view else { continue };
+            for param in view.groups.iter_mut().flat_map(|g| g.params.iter_mut()) {
+                if !param.automated {
+                    continue;
+                }
+                if let Some((value, display)) = doc.automated_param(&param.address, tick)
+                    && (param.value != value || param.display != display)
+                {
+                    param.value = value;
+                    param.display = display;
+                    moved[which] = true;
+                }
+            }
+        }
+        // And the mixer's faders and pans.
+        let mut mixer = false;
+        for (strip, s) in self.mixer_strips.iter_mut().enumerate() {
+            let (gain, pan) = doc.automated_mixer(strip, tick);
+            if let Some(db) = gain
+                && db != s.gain_db
+            {
+                s.gain_db = db;
+                mixer = true;
+            }
+            if let Some(pan) = pan
+                && pan != s.pan
+            {
+                s.pan = pan;
+                mixer = true;
+            }
+        }
+        if mixer {
+            self.tree.invalidate(PANEL);
+        }
+        if moved[0] {
+            self.redraw_editor(EditorKind::Effect);
+        }
+        if moved[1] {
+            self.redraw_editor(EditorKind::Instrument);
+        }
     }
 
     /// A knob whose value arrived from anywhere but the pointer — a
@@ -8432,6 +8839,7 @@ impl WindowApp {
                 crate::canvas::LOGS_LABEL,
                 crate::canvas::WHATS_NEW_LABEL,
                 crate::canvas::SUPPORT_LINK_LABEL,
+                crate::canvas::REPORT_LINK_LABEL,
                 crate::canvas::LEARN_BUTTON,
                 crate::canvas::LEARN_OFFER,
                 crate::canvas::LEARN_TAKE,
@@ -8977,13 +9385,18 @@ impl WindowApp {
                 self.labels.ensure_small(name, &font, &mut self.text);
             }
         }
-        // **A Master's loudness strip**: its four captions, small, and their
-        // values, from the function the renderer draws them with.
+        // **A Master's deck**: every string it draws, at its size, from the
+        // function the renderer draws them with.
         if let Some(meter) = self.master_meter {
-            for (caption, value) in crate::canvas::master_meter_cells(&meter) {
-                self.labels.ensure_small(caption, &font, &mut self.text);
-                want(&mut self.labels, &mut self.text, &value);
+            let (small, regular, big) = crate::canvas::master_strings(&meter);
+            for text in &small {
+                self.labels.ensure_small(text, &font, &mut self.text);
             }
+            for text in &regular {
+                want(&mut self.labels, &mut self.text, text);
+            }
+            self.labels
+                .ensure_styled(&big, &font, crate::canvas::MASTER_BIG_STYLE, &mut self.text);
         }
         // **The notepad's page**, under exactly the strings `draw_notepad`
         // looks up: every line on screen, in the monospace shelf at the pad's
@@ -9211,6 +9624,9 @@ impl WindowApp {
         for change in self.meter.changes() {
             let text = change.signature().label();
             self.labels.ensure(&text, &font, &mut self.text);
+        }
+        for change in &self.key_changes {
+            self.labels.ensure(&change.label(), &font, &mut self.text);
         }
 
         // The mixer's names and read-outs, bounded by the strips on screen.
@@ -9701,6 +10117,9 @@ impl WindowApp {
         for (control, _) in &self.timeline_bar.items {
             let caption = match control {
                 crate::canvas::TimelineControl::Snap => &timeline_snap,
+                crate::canvas::TimelineControl::Stretch => {
+                    crate::canvas::stretch_caption(self.timeline.stretch_mode())
+                }
                 other => other.label(),
             };
             self.labels.ensure(caption, &font, &mut self.text);
@@ -9830,6 +10249,11 @@ impl WindowApp {
         if let Drag::MeterFlag { from, to, was } = self.drag {
             self.drag = Drag::None;
             self.drop_meter_flag(from, to, was);
+            return;
+        }
+        if let Drag::KeyFlag { from, to, was } = self.drag {
+            self.drag = Drag::None;
+            self.drop_key_flag(from, to, was);
             return;
         }
         // A ruler drag lands where it was let go, not a frame later — and
@@ -10091,6 +10515,49 @@ impl WindowApp {
                 self.pan.release(now);
             }
         }
+        // A touchpad over an open menu: its spring follows the fingers, as
+        // the wheel's notches already glide it (`wheel_menu`).
+        if let WheelInput::Pixels { y, lifted, .. } = input {
+            let (px, py) = self.cursor;
+            if let Some((_, menu)) = &self.menu
+                && menu.frame.contains(px, py)
+            {
+                if !menu.scrolls() {
+                    return;
+                }
+                let now = self.now_s();
+                if !self.menu_wheeled {
+                    self.menu_spring.set_max(menu.max_scroll());
+                    self.menu_spring.jump_to(menu.scroll());
+                }
+                self.menu_spring.set_max(menu.max_scroll());
+                if y != 0.0 {
+                    self.menu_spring.touch(-y, now);
+                }
+                if lifted {
+                    self.menu_spring.release(now);
+                }
+                self.menu_wheeled = true;
+                self.step_menu_spring(0.0);
+                self.tree.invalidate_rect(self.layout.window);
+                self.request_redraw_if_dirty();
+                return;
+            }
+        }
+        // A list under the pointer — the rack, the browser's two — springs.
+        if let Some(i) = self.list_under_pointer() {
+            self.wheel_list(i, input);
+            return;
+        }
+        // Fingers lifted somewhere else: a list they were on coasts.
+        if let WheelInput::Pixels { lifted: true, .. } = input {
+            let now = self.now_s();
+            for (i, spring) in self.list_springs.iter_mut().enumerate() {
+                if self.wheeled[i] {
+                    spring.release(now);
+                }
+            }
+        }
         let (dx, dy) = match input {
             WheelInput::Lines { x, y } => (x, y),
             WheelInput::Pixels { x, y, .. } => (x / 40.0, y / 40.0),
@@ -10277,22 +10744,16 @@ impl WindowApp {
             || appearing
     }
 
-    /// The lists' glides: to the row each is scrolled to, landing at once
-    /// unless the wheel moved it (`wheeled`). Called before every layout of
-    /// them, so a channel added, a search typed or a tab switched lands
-    /// where it is meant to be with no frame in between.
+    /// The lists' springs: on the row each is scrolled to, at once, unless
+    /// the wheel or a touchpad is moving it (`wheeled`). Called before every
+    /// layout of them, so a channel added, a search typed or a tab switched
+    /// lands where it is meant to be with no frame in between.
     fn settle_list_glides(&mut self) {
         let targets = self.list_targets();
-        for (i, glide) in [
-            &mut self.rack_glide,
-            &mut self.file_glide,
-            &mut self.preset_glide,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let row = self.options.theme.metrics.row_height;
+        for (i, spring) in self.list_springs.iter_mut().enumerate() {
             if !self.wheeled[i] {
-                glide.jump(targets[i]);
+                spring.place(targets[i] * row);
             }
         }
     }
@@ -10310,27 +10771,133 @@ impl WindowApp {
         ]
     }
 
-    /// One frame of the lists that glide. Whether any is still moving.
+    /// The furthest each list scrolls, in rows: its last row resting on
+    /// its foot — where a spring's end is.
+    fn list_ends(&self) -> [f32; 3] {
+        let row = self.options.theme.metrics.row_height.max(1.0);
+        let fits = |r: crate::layout::Rect| (r.height / row).floor() as usize;
+        [
+            self.channels
+                .len()
+                .saturating_sub(self.rack.capacity.max(1)) as f32,
+            self.browser_rows()
+                .saturating_sub(fits(self.browser.files).max(1)) as f32,
+            self.presets
+                .len()
+                .saturating_sub(fits(self.browser.presets).max(1)) as f32,
+        ]
+    }
+
+    /// Which list the wheel would move here: the rack (0), the browser's
+    /// files (1) or its presets (2) — `None` over anything else, and while
+    /// a page, a picker or a card is in front.
+    fn list_under_pointer(&self) -> Option<usize> {
+        if self.keybinds.is_some()
+            || self.help.is_some()
+            || self.settings_page.is_some()
+            || self.welcome.is_some()
+            || self.theme_editor.is_some()
+            || self.vocal_edit.picker.is_some()
+            || self.vocal_edit.page.is_some()
+        {
+            return None;
+        }
+        let (x, y) = self.cursor;
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|(_, menu)| menu.frame.contains(x, y))
+        {
+            return None;
+        }
+        if self.layout.rack.frame.contains(x, y) {
+            return (self.rack_tab != crate::document::RackTab::Prefabs).then_some(0);
+        }
+        if self.layout.browser.frame.contains(x, y) {
+            return Some(if self.browser.presets.contains(x, y) {
+                2
+            } else {
+                1
+            });
+        }
+        None
+    }
+
+    /// The wheel or a touchpad over list `i`: its spring takes it.
+    fn wheel_list(&mut self, i: usize, input: WheelInput) {
+        let row = self.options.theme.metrics.row_height;
+        let now = self.now_s();
+        if !self.wheeled[i] {
+            let target = self.list_targets()[i];
+            self.list_springs[i].place(target * row);
+        }
+        self.list_springs[i].set_max(self.list_ends()[i] * row);
+        match input {
+            WheelInput::Lines { y, .. } => {
+                self.list_springs[i].wheel(-y * crate::canvas::PAGE_SCROLL_STEP);
+            }
+            WheelInput::Pixels { y, lifted, .. } => {
+                if y != 0.0 {
+                    self.list_springs[i].touch(-y, now);
+                }
+                if lifted {
+                    self.list_springs[i].release(now);
+                }
+            }
+        }
+        self.wheeled[i] = true;
+        // A touch moves the list now, not on the next frame.
+        self.step_list_glides(0.0);
+        self.relayout_panels();
+        self.tree.invalidate(if i == 0 { RACK } else { BROWSER });
+        self.update_hover();
+        self.request_redraw_if_dirty();
+    }
+
+    /// One frame of the lists' springs. Whether any is still moving.
     fn step_list_glides(&mut self, dt: f32) -> bool {
         if !self.wheeled.iter().any(|w| *w) {
             return false;
         }
-        let targets = self.list_targets();
+        let row = self.options.theme.metrics.row_height.max(1.0);
+        let ends = self.list_ends();
+        let now = self.now_s();
         let mut moved = [false; 3];
-        for (i, glide) in [
-            &mut self.rack_glide,
-            &mut self.file_glide,
-            &mut self.preset_glide,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if self.wheeled[i] {
-                moved[i] = glide.step(targets[i], dt);
-                if glide.position() == targets[i] {
-                    self.wheeled[i] = false;
+        let mut rows = [None; 3];
+        for (i, spring) in self.list_springs.iter_mut().enumerate() {
+            if !self.wheeled[i] {
+                continue;
+            }
+            spring.set_max(ends[i] * row);
+            let before = spring.position();
+            let mut moving = spring.step(dt, now);
+            if !moving {
+                // A coast stops anywhere; a list rests on a whole row, so it
+                // glides the rest of the way rather than snapping there.
+                let whole = (spring.position() / row).round() * row;
+                if (spring.position() - whole).abs() > 0.01 {
+                    spring.glide_to(whole);
+                    moving = true;
                 }
             }
+            moved[i] = spring.position() != before;
+            // The row the rest of the window reads — keys, the scroll bar:
+            // where the list is going, as the old notch said at once.
+            let at = (spring.destination() / row).round().clamp(0.0, ends[i]) as usize;
+            rows[i] = Some(at);
+            if !moving {
+                self.wheeled[i] = false;
+                spring.place(at as f32 * row);
+            }
+        }
+        if let Some(at) = rows[0] {
+            self.rack_scroll = at;
+        }
+        if let Some(at) = rows[1] {
+            self.file_scroll = at;
+        }
+        if let Some(at) = rows[2] {
+            self.preset_scroll = at;
         }
         if moved.iter().any(|m| *m) {
             self.relayout_panels();
@@ -10401,8 +10968,12 @@ impl WindowApp {
             .test_clock
             .unwrap_or_else(|| self.glide_clock.elapsed().as_secs_f64());
         let moving = self.menu_spring.step(dt, now);
-        let to = self.menu_spring.position().clamp(0.0, menu.max_scroll());
+        // The scroll within the list, and the give past an end shown as
+        // the rows moving with nothing behind them.
+        let at = self.menu_spring.position();
+        let to = at.clamp(0.0, menu.max_scroll());
         menu.scroll_by(to - menu.scroll());
+        menu.set_give(at - to);
         self.tree.invalidate_rect(self.layout.window);
         if !moving {
             self.menu_wheeled = false;
@@ -11393,6 +11964,7 @@ impl WindowApp {
             Drag::Timeline => self.drag_timeline(),
             Drag::TimelineRuler => self.mark_on_timeline(x),
             Drag::MeterFlag { from, was, .. } => self.drag_meter_flag(from, was, x),
+            Drag::KeyFlag { from, was, .. } => self.drag_key_flag(from, was, x),
             Drag::Divider => self.drag_divider(y),
             Drag::SidebarSeam => self.drag_sidebar_seam(x),
             Drag::SidebarSplit => self.drag_sidebar_split(y),
@@ -12572,6 +13144,30 @@ impl WindowApp {
     /// The arrangement after a lane was made: it is drawn there, selected,
     /// and that is where it is edited — *"then it creates a new automation
     /// clip in my arrangement"*. Nothing opens.
+    /// Makes the lane for the open audio clip's `field` knob (board report
+    /// #54), aimed at that clip.
+    fn automate_audio_knob(&mut self, field: crate::canvas::AudioField) {
+        let Some(open) = &self.audio_clip else {
+            return;
+        };
+        let target = match field {
+            crate::canvas::AudioField::Gain => fontelle_types::ParamTarget::ClipGain(open.id),
+            crate::canvas::AudioField::Pan => fontelle_types::ParamTarget::ClipPan(open.id),
+            _ => return,
+        };
+        let label = format!(
+            "{} \u{2014} {}",
+            open.name,
+            crate::canvas::audio_row_label(field)
+        );
+        let at = self.view.position_sample;
+        if let Some(doc) = &mut self.options.document {
+            let at = doc.playhead_song_tick(at);
+            doc.create_automation(&target.address(), &label, at);
+        }
+        self.lane_made();
+    }
+
     fn lane_made(&mut self) {
         self.refresh_studio();
         self.refresh_title();
@@ -14202,6 +14798,8 @@ impl WindowApp {
             .as_ref()
             .and_then(|doc| doc.master_insert_meter(strip, slot));
         self.master_ceiling_held = None;
+        self.master_history.clear();
+        self.master_history_at = None;
         self.tune = tune;
         // A pad opened afresh starts with the keyboard elsewhere and the page
         // at the top, so that opening a window never eats the next keystroke.
@@ -16678,7 +17276,10 @@ impl WindowApp {
             .iter()
             .find(|e| e.kind == EditorKind::Instrument)
         {
-            let size = winit::dpi::LogicalSize::new(w, h);
+            let size = winit::dpi::LogicalSize::new(
+                f64::from(w) * self.interface_zoom,
+                f64::from(h) * self.interface_zoom,
+            );
             editor.window.set_min_inner_size(Some(size));
             let _ = editor.window.request_inner_size(size);
         }
@@ -17045,6 +17646,13 @@ impl WindowApp {
     /// chooser are clicked, and the right button offers an automation lane —
     /// because it is the same panel with a different list in it.
     fn press_insert_panel(&mut self, button: MouseButton, x: f32, y: f32) {
+        // A Master's Measure button: the song measured beside the window.
+        if self.master_meter.is_some() && crate::canvas::master_hit(&self.master_deck, x, y) {
+            if button == MouseButton::Left {
+                self.measure_song();
+            }
+            return;
+        }
         // The key row, above the controls and not among them: a click that
         // lands on a chip is a choice rather than a knob. The first chip is
         // "no key", which is why
@@ -17746,6 +18354,39 @@ impl WindowApp {
         // the roll's chrome is: the right button erases, and neither of them
         // holds a clip.
         if self.timeline_layout.ruler.contains(x, y) {
+            // A key change's flag (board report #59): chosen, so the roll's
+            // key boxes edit it; held, it moves to another bar.
+            let key_flag = crate::canvas::key_flags(
+                &self.timeline.view,
+                self.timeline_layout.grid,
+                self.timeline_layout.ruler,
+                &self.meter,
+                &self.key_changes,
+            )
+            .into_iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(bar, _)| bar);
+            let was_key = self.key_selected;
+            self.key_selected = key_flag;
+            if was_key != self.key_selected {
+                self.refresh_studio();
+                self.tree.invalidate(PANEL);
+                self.tree.invalidate(TIMELINE);
+            }
+            if let Some(bar) = key_flag {
+                self.meter_selected = None;
+                if button == MouseButton::Left {
+                    self.drag = Drag::KeyFlag {
+                        from: bar,
+                        to: bar,
+                        was: was_key == Some(bar),
+                    };
+                    self.tree.invalidate(TIMELINE);
+                } else if button == MouseButton::Right {
+                    self.open_key_menu(MenuTarget::KeyScale);
+                }
+                return;
+            }
             // A change's flag: chosen, so the signature box edits it — and
             // chosen again, let go. Anywhere else on the ruler lets go too.
             let flag = crate::canvas::meter_flags(
@@ -18067,6 +18708,49 @@ impl WindowApp {
             self.drag = Drag::MeterFlag { from, to, was };
             self.tree.invalidate(TIMELINE);
         }
+    }
+
+    /// A key change's flag held on the ruler, following the pointer to the
+    /// nearest bar line — never onto bar 1, whose key is the song's own.
+    fn drag_key_flag(&mut self, from: u32, was: bool, x: f32) {
+        let grid = self.timeline_layout.grid;
+        let (x, _) = clamp_to_grid(grid, x, grid.y);
+        let tick = timeline_x_to_tick(&self.timeline.view, grid, x).max(0);
+        let (bar, into) = self.meter.bar_at(tick);
+        let nearest = if into * 2 >= self.meter.bar_ticks(bar) {
+            bar + 1
+        } else {
+            bar
+        };
+        let to = nearest.max(1);
+        if self.drag != (Drag::KeyFlag { from, to, was }) {
+            self.drag = Drag::KeyFlag { from, to, was };
+            self.tree.invalidate(TIMELINE);
+        }
+    }
+
+    /// A key change's flag let go: moved — one undo — or, if it never left
+    /// its bar, a click, which lets go of the one already chosen.
+    fn drop_key_flag(&mut self, from: u32, to: u32, was: bool) {
+        if to == from {
+            if was {
+                self.key_selected = None;
+                self.refresh_studio();
+                self.tree.invalidate(PANEL);
+            }
+            self.tree.invalidate(TIMELINE);
+            return;
+        }
+        if let Some(doc) = &mut self.options.document {
+            doc.move_key_change(from, to);
+            doc.end_gesture();
+        }
+        self.key_selected = Some(to);
+        self.status = format!("The key change moved to bar {}", to + 1);
+        self.refresh_studio();
+        self.refresh_title();
+        self.tree.invalidate(TIMELINE);
+        self.tree.invalidate(PANEL);
     }
 
     /// The flag let go: moved to the bar it was over — one undo — or, if it
@@ -18950,10 +19634,13 @@ impl WindowApp {
     /// it.
     fn resize_from_window(&mut self) {
         let Some(live) = &self.live else {
+            if let Some((w, h, device)) = self.windowless_surface {
+                self.resize(w, h, device * self.interface_zoom);
+            }
             return;
         };
         let size = live.window.inner_size();
-        let scale = live.window.scale_factor();
+        let scale = live.window.scale_factor() * self.interface_zoom;
         self.resize(size.width.max(1), size.height.max(1), scale);
         if let Some(live) = &self.live {
             live.window.request_redraw();
@@ -21072,17 +21759,22 @@ impl WindowApp {
             MenuTarget::InstrumentParam { name, .. } | MenuTarget::AutomateMixer { name, .. } => {
                 crate::canvas::knob_menu(name, false, self.knob_clipboard.is_some()).0
             }
-            // A clip's knob has no automation lane to make — the clip is the
-            // thing on the arrangement — so it is the value rows alone.
-            MenuTarget::AudioKnob(field) => vec![
-                MenuEntry::disabled(crate::canvas::audio_row_label(*field).to_string()),
-                MenuEntry::new("Copy value").after_rule(),
-                if self.knob_clipboard.is_some() {
+            // A clip's Gain and Pan can be automated (board report #54):
+            // *Automate* first, as on every other knob, then the value rows.
+            MenuTarget::AudioKnob(field) => {
+                let label = crate::canvas::audio_row_label(*field).to_string();
+                let mut entries = vec![MenuEntry::disabled(label.clone())];
+                if audio_knob_automates(*field) {
+                    entries.push(MenuEntry::new(format!("Automate {label}")));
+                }
+                entries.push(MenuEntry::new("Copy value").after_rule());
+                entries.push(if self.knob_clipboard.is_some() {
                     MenuEntry::new("Paste value")
                 } else {
                     MenuEntry::disabled("Paste value")
-                },
-            ],
+                });
+                entries
+            }
             MenuTarget::Tempo => crate::canvas::automate_menu("Tempo"),
             // The three instruments, in one order, from one list — so the two
             // menus that offer them cannot come to disagree about what there
@@ -21275,7 +21967,9 @@ impl WindowApp {
                 }
                 entries
             }
-            MenuTarget::TypeValue { name, .. } | MenuTarget::WaveFormula { name, .. } => {
+            MenuTarget::TypeValue { name, .. }
+            | MenuTarget::TypeKnob { name, .. }
+            | MenuTarget::WaveFormula { name, .. } => {
                 crate::canvas::name_prompt_entries(name, self.menu_filter.text())
             }
             MenuTarget::FlopKnob { address, name } => self
@@ -21561,14 +22255,7 @@ impl WindowApp {
             }
             MenuTarget::GhostMenu => self.ghost_menu().0,
             MenuTarget::KeyRoot => crate::canvas::root_menu(self.key_root),
-            MenuTarget::KeyScale => {
-                crate::canvas::scale_menu_with(
-                    self.menu_filter.text(),
-                    self.song_key.as_ref(),
-                    self.scale_paste.as_ref(),
-                )
-                .0
-            }
+            MenuTarget::KeyScale => self.key_scale_menu().0,
             MenuTarget::FindScale => self
                 .scale_finding
                 .as_ref()
@@ -21708,10 +22395,13 @@ impl WindowApp {
                 .clip_routes
                 .iter()
                 .position(|(id, _)| *id == open.data.mixer_track);
+            // And a new track, last, as the rack's route menu offers one
+            // (board report #56).
             let names = self
                 .clip_routes
                 .iter()
                 .map(|(_, name)| name.clone())
+                .chain(std::iter::once(crate::canvas::NEW_TRACK.to_string()))
                 .collect();
             return (names, at);
         }
@@ -21893,6 +22583,7 @@ impl WindowApp {
                     | MenuTarget::DevicePresetName(_)
                     | MenuTarget::DevicePresetNewCategory(_)
                     | MenuTarget::TypeValue { .. }
+                    | MenuTarget::TypeKnob { .. }
                     | MenuTarget::WaveFormula { .. }
                     | MenuTarget::ClipName(_)
             )
@@ -22485,12 +23176,169 @@ impl WindowApp {
             (Row::CopyScale, _) => self.copy_tune_scale(),
             (Row::PasteScale, _) => self.paste_tune_scale(),
             (Row::CopyValue, _) => self.knob_clipboard = self.knob_value_of(target),
+            (Row::TypeValue, _) => self.ask_knob_value(target),
             (Row::PasteValue, _) => {
                 if let Some(value) = self.knob_clipboard {
                     self.paste_knob_value(target, value);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Opens the prompt to type `target`'s value into, beside the pointer,
+    /// seeded with what its read-out says now.
+    fn ask_knob_value(&mut self, target: &MenuTarget) {
+        use crate::canvas::MixerControl;
+        let find = |view: Option<&crate::canvas::InstrumentView>,
+                    hit: &dyn Fn(&crate::canvas::InstrumentParam) -> bool| {
+            view.and_then(|view| {
+                view.groups
+                    .iter()
+                    .flat_map(|g| g.params.iter())
+                    .find(|p| hit(p))
+                    .map(|p| (p.label.clone(), p.display.clone()))
+            })
+        };
+        let (name, display) = match target {
+            MenuTarget::InsertParam { param, name } => (
+                name.clone(),
+                find(self.insert_view.as_ref(), &|p| {
+                    p.address.as_str() == param.as_str()
+                })
+                .map(|(_, d)| d)
+                .unwrap_or_default(),
+            ),
+            MenuTarget::InstrumentParam { address, name } => (
+                name.clone(),
+                find(self.instrument.as_ref(), &|p| p.address == *address)
+                    .map(|(_, d)| d)
+                    .unwrap_or_default(),
+            ),
+            MenuTarget::AutomateMixer { control, name } => {
+                let display = match *control {
+                    MixerControl::Gain(strip) => self
+                        .mixer_strips
+                        .get(strip)
+                        .map(|s| format!("{:.1} dB", s.gain_db)),
+                    MixerControl::Pan(strip) => self
+                        .mixer_strips
+                        .get(strip)
+                        .map(|s| format!("{:.0}", s.pan * 100.0)),
+                    MixerControl::InsertMix { strip, slot } => self
+                        .mixer_strips
+                        .get(strip)
+                        .and_then(|s| s.inserts.get(slot))
+                        .map(|i| format!("{:.0}%", i.mix * 100.0)),
+                };
+                (name.clone(), display.unwrap_or_default())
+            }
+            _ => return,
+        };
+        let bounds = match target.editor_window() {
+            Some(kind) => self
+                .editors
+                .iter()
+                .find(|e| e.kind == kind)
+                .map(|e| e.panel.frame)
+                .unwrap_or(self.layout.window),
+            None => self.layout.window,
+        };
+        self.dismissed = None;
+        let (x, y) = self.cursor;
+        self.open_menu(
+            MenuTarget::TypeKnob {
+                knob: Box::new(target.clone()),
+                name,
+            },
+            x,
+            y,
+            bounds,
+        );
+        if self.menu.is_some() {
+            self.menu_filter.set(display);
+            self.menu_filter.select_all();
+            self.relayout_menu();
+        }
+        self.redraw_editors();
+    }
+
+    /// `text`, typed into the prompt for `knob`, set on it as one undo — or
+    /// a toast saying it is not a value the knob takes.
+    fn type_knob(&mut self, knob: &MenuTarget, text: &str) {
+        use crate::canvas::MixerControl;
+        let Some(doc) = &mut self.options.document else {
+            return;
+        };
+        let landed = match knob {
+            MenuTarget::InsertParam { param, .. } => {
+                let value = self
+                    .open_insert
+                    .and_then(|(strip, slot)| doc.insert_param_from_text(strip, slot, param, text));
+                value.map(|value| {
+                    let param = param.clone();
+                    self.write_insert_param(&param, value);
+                })
+            }
+            MenuTarget::InstrumentParam { address, .. } => {
+                let value = doc.instrument_param_from_text(address, text);
+                value.map(|value| {
+                    let address = address.clone();
+                    self.set_param(&address, value);
+                    self.redraw_editor(EditorKind::Instrument);
+                })
+            }
+            MenuTarget::AutomateMixer { control, .. } => {
+                let typed = crate::canvas::parse_typed(text);
+                match (*control, typed) {
+                    (MixerControl::Gain(strip), Some(t)) if t.unit.is_empty() || t.unit == "db" => {
+                        doc.set_track_gain_db(strip, t.value);
+                        Some(())
+                    }
+                    // A pan as the read-out says one: -100 to 100, or "30L".
+                    (MixerControl::Pan(strip), Some(t)) => {
+                        let v = match t.unit.as_str() {
+                            "l" => -t.value,
+                            "r" | "" => t.value,
+                            "%" => t.value * 100.0,
+                            _ => f32::NAN,
+                        };
+                        v.is_finite().then(|| {
+                            doc.set_track_pan(strip, (v / 100.0).clamp(-1.0, 1.0));
+                        })
+                    }
+                    (MixerControl::Pan(strip), None) if text.eq_ignore_ascii_case("c") => {
+                        doc.set_track_pan(strip, 0.0);
+                        Some(())
+                    }
+                    (MixerControl::InsertMix { strip, slot }, Some(t)) => {
+                        let share = if t.unit == "%" {
+                            t.value
+                        } else {
+                            t.value / 100.0
+                        };
+                        doc.set_insert_mix(strip, slot, share.clamp(0.0, 1.0));
+                        Some(())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match landed {
+            Some(()) => {
+                if let Some(doc) = &mut self.options.document {
+                    doc.end_gesture();
+                }
+                self.refresh_studio();
+                self.refresh_title();
+                self.tree.invalidate(PANEL);
+                self.redraw_editors();
+            }
+            None => {
+                self.show_toast(format!("\"{text}\" is not a value this knob takes"), false);
+                self.redraw_editors();
+            }
         }
     }
 
@@ -22830,6 +23678,12 @@ impl WindowApp {
                             doc.add_insert(strip, kind);
                         }
                         self.open_newest_insert(strip);
+                        // A Master measures the song as it goes on, so the
+                        // first play is at the gain the whole song wants
+                        // rather than one that climbs through the intro.
+                        if kind == fontelle_types::EffectKind::Master {
+                            self.measure_song();
+                        }
                     }
                     Some(EffectRow::Plugin(which)) => {
                         let name = self
@@ -23057,6 +23911,12 @@ impl WindowApp {
                     Some(Err(why)) => self.show_toast(why, false),
                     None => {}
                 }
+            }
+            (MenuTarget::TypeKnob { knob, .. }, _) => {
+                let knob = (**knob).clone();
+                let text = self.menu_filter.text().trim().to_string();
+                self.menu_filter.clear();
+                self.type_knob(&knob, &text);
             }
             (MenuTarget::TypeValue { address, .. }, _) => {
                 let address = address.clone();
@@ -23475,22 +24335,37 @@ impl WindowApp {
                 let target = target.clone();
                 self.choose_knob_menu(&target, index);
             }
-            (MenuTarget::AudioKnob(field), 1) => {
-                self.knob_clipboard = self
-                    .audio_clip
-                    .as_ref()
-                    .and_then(|open| crate::canvas::audio_row_fraction(&open.data, *field));
-            }
-            (MenuTarget::AudioKnob(field), 2) => {
+            // Automate, where the knob has it — the value rows after it.
+            (MenuTarget::AudioKnob(field), index) => {
                 let field = *field;
-                if let Some(value) = self.knob_clipboard
-                    && let Some(open) = &mut self.audio_clip
-                {
-                    crate::canvas::set_audio_row_fraction(&mut open.data, field, value);
-                    self.write_audio_clip(field);
-                    if let Some(doc) = &mut self.options.document {
-                        doc.end_gesture();
+                let row = if audio_knob_automates(field) {
+                    if index == 1 {
+                        self.automate_audio_knob(field);
+                        return;
                     }
+                    index.saturating_sub(1)
+                } else {
+                    index
+                };
+                match row {
+                    1 => {
+                        self.knob_clipboard = self
+                            .audio_clip
+                            .as_ref()
+                            .and_then(|open| crate::canvas::audio_row_fraction(&open.data, field));
+                    }
+                    2 => {
+                        if let Some(value) = self.knob_clipboard
+                            && let Some(open) = &mut self.audio_clip
+                        {
+                            crate::canvas::set_audio_row_fraction(&mut open.data, field, value);
+                            self.write_audio_clip(field);
+                            if let Some(doc) = &mut self.options.document {
+                                doc.end_gesture();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             (MenuTarget::Tempo, 1) => {
@@ -23600,13 +24475,40 @@ impl WindowApp {
                 }
             }
             (MenuTarget::KeyScale, index) => {
-                let rows = crate::canvas::scale_menu_with(
-                    self.menu_filter.text(),
-                    self.song_key.as_ref(),
-                    self.scale_paste.as_ref(),
-                )
-                .1;
+                let rows = self.key_scale_menu().1;
                 match rows.get(index) {
+                    Some(crate::canvas::ScaleMenuRow::AddKeyChange(bar)) => {
+                        let bar = *bar;
+                        let here = self
+                            .options
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.key_at_bar(bar));
+                        if let Some(doc) = &mut self.options.document {
+                            doc.put_key_change(bar, here);
+                            doc.end_gesture();
+                        }
+                        self.key_selected = Some(bar);
+                        self.meter_selected = None;
+                        self.status = format!(
+                            "Key change at bar {} \u{2014} the key boxes now set it",
+                            bar + 1
+                        );
+                        self.refresh_studio();
+                        self.refresh_title();
+                        self.tree.invalidate(TIMELINE);
+                    }
+                    Some(crate::canvas::ScaleMenuRow::RemoveKeyChange(bar)) => {
+                        let bar = *bar;
+                        if let Some(doc) = &mut self.options.document {
+                            doc.remove_key_change(bar);
+                            doc.end_gesture();
+                        }
+                        self.key_selected = None;
+                        self.refresh_studio();
+                        self.refresh_title();
+                        self.tree.invalidate(TIMELINE);
+                    }
                     Some(crate::canvas::ScaleMenuRow::FindScale) => self.open_find_scale(),
                     Some(crate::canvas::ScaleMenuRow::NoScale) => self.choose_song_key(None),
                     Some(crate::canvas::ScaleMenuRow::FitNotes) => self.fit_notes_to_key(),
@@ -23705,8 +24607,26 @@ impl WindowApp {
             // press, whichever end of the list it is at.
             (MenuTarget::AudioRow(field), index) => {
                 let field = *field;
-                let tracks: Vec<Option<fontelle_types::MixerTrackId>> =
+                let mut tracks: Vec<Option<fontelle_types::MixerTrackId>> =
                     self.clip_routes.iter().map(|(id, _)| *id).collect();
+                // The last row is a new track: made, and the clip sent to it.
+                if field == crate::canvas::AudioField::Route && index == tracks.len() {
+                    let Some(doc) = &mut self.options.document else {
+                        return;
+                    };
+                    let ids = |doc: &dyn crate::document::StudioHost| {
+                        (0..doc.mixer_strips().len())
+                            .filter_map(|strip| doc.mixer_track_id(strip))
+                            .collect::<Vec<_>>()
+                    };
+                    let before = ids(doc.as_ref());
+                    doc.add_mixer_track();
+                    let made = ids(doc.as_ref())
+                        .into_iter()
+                        .find(|id| !before.contains(id));
+                    self.refresh_studio();
+                    tracks.push(made);
+                }
                 let Some(open) = &mut self.audio_clip else {
                     return;
                 };
@@ -23742,6 +24662,11 @@ impl WindowApp {
                         let here = self.meter.signature_of(bar);
                         self.set_meter_change(bar, Some(here));
                         self.meter_selected = Some(bar);
+                        // One flag chosen at a time: the key boxes go back
+                        // to the key where the open clip is.
+                        if self.key_selected.take().is_some() {
+                            self.refresh_studio();
+                        }
                         self.status = format!(
                             "Signature change at bar {} \u{2014} the signature box now sets it",
                             bar + 1
@@ -24277,11 +25202,11 @@ impl WindowApp {
             match event {
                 FileDragEvent::Enter { surface, x, y } => {
                     self.pointer_window = self.window_of_surface(surface);
-                    self.cursor = (x, y);
+                    self.cursor = self.unzoomed((x, y));
                     self.file_hovered(None);
                 }
                 FileDragEvent::Motion { x, y } => {
-                    self.cursor = (x, y);
+                    self.cursor = self.unzoomed((x, y));
                     if self.hovering.is_some() {
                         self.refresh_carry();
                     }
@@ -24331,7 +25256,7 @@ impl WindowApp {
         let Some(window) = window else {
             return;
         };
-        if let Some((x, y)) = crate::file_drag::pointer_in(&window)
+        if let Some((x, y)) = crate::file_drag::pointer_in(&window).map(|at| self.unzoomed(at))
             && (x, y) != self.cursor
         {
             self.cursor = (x, y);
@@ -25293,6 +26218,11 @@ impl WindowApp {
         };
         if !menu.frame.contains(x, y) {
             return false;
+        }
+        // A menu that fits has nowhere to go and nothing to give: the wheel
+        // is its, and does nothing.
+        if !menu.scrolls() {
+            return true;
         }
         // Glides there (`menu_spring`), from wherever the menu is now.
         if !self.menu_wheeled {
@@ -26763,11 +27693,18 @@ impl WindowApp {
                     doc.end_gesture();
                 }
             }
-            self.status = if self.timeline.stretch() {
-                "Stretch on \u{2014} an edge drag fits the take to the block".to_string()
-            } else {
-                "Stretch off \u{2014} an edge drag trims".to_string()
-            };
+            self.status = match self.timeline.stretch_mode() {
+                fontelle_types::ClipStretch::Stretch => {
+                    "Stretch \u{2014} an edge drag fits the take to the block, keeping its pitch"
+                }
+                fontelle_types::ClipStretch::Resample => {
+                    "Resample \u{2014} an edge drag fits the take to the block, and its pitch moves"
+                }
+                fontelle_types::ClipStretch::Off | fontelle_types::ClipStretch::IgnoreTempo => {
+                    "Stretch off \u{2014} an edge drag trims"
+                }
+            }
+            .to_string();
             self.tree.invalidate(TIMELINE);
         }
     }
@@ -26781,6 +27718,57 @@ impl WindowApp {
     ///
     /// Under the chip rather than at the pointer, because that is what a
     /// drop-down is: the list appears where the value was.
+    /// The scale menu, with the key-change rows (board report #59) among its
+    /// actions: *add a key change* at the marker's bar, and *remove* the one
+    /// chosen on the ruler.
+    fn key_scale_menu(
+        &self,
+    ) -> (
+        Vec<crate::canvas::MenuEntry>,
+        Vec<crate::canvas::ScaleMenuRow>,
+    ) {
+        use crate::canvas::{MenuEntry, ScaleMenuRow};
+        let (mut entries, mut rows) = crate::canvas::scale_menu_with(
+            self.menu_filter.text(),
+            self.song_key.as_ref(),
+            self.scale_paste.as_ref(),
+        );
+        if !self.menu_filter.text().trim().is_empty() {
+            return (entries, rows);
+        }
+        // Read off the marker itself, as the signature box's menu does.
+        let marker = self
+            .options
+            .document
+            .as_ref()
+            .map_or(self.song_marker, |doc| doc.playhead_song_tick(self.marker));
+        let marker_bar = self.meter.bar_at(marker).0;
+        let mut extra = Vec::new();
+        if marker_bar > 0 && !self.key_changes.iter().any(|c| c.bar == marker_bar) {
+            extra.push((
+                MenuEntry::new(format!("   Add a key change at bar {}", marker_bar + 1)),
+                ScaleMenuRow::AddKeyChange(marker_bar),
+            ));
+        }
+        if let Some(bar) = self.key_selected {
+            extra.push((
+                MenuEntry::new(format!("   Remove the key change at bar {}", bar + 1)),
+                ScaleMenuRow::RemoveKeyChange(bar),
+            ));
+        }
+        // After the actions, before the first family of scales.
+        let at = rows
+            .iter()
+            .skip(1)
+            .position(|r| *r == ScaleMenuRow::Heading)
+            .map_or(rows.len(), |i| i + 1);
+        for (offset, (entry, row)) in extra.into_iter().enumerate() {
+            entries.insert(at + offset, entry);
+            rows.insert(at + offset, row);
+        }
+        (entries, rows)
+    }
+
     /// Drops the root or the scale list under its chip.
     fn open_key_menu(&mut self, target: MenuTarget) {
         // What the clipboard holds, read once now, so the chooser can offer
@@ -26812,6 +27800,19 @@ impl WindowApp {
     /// that scale"*. Not the selection: the last note drawn is always left
     /// selected, and on the first try that fitted one note of three.
     fn choose_song_key(&mut self, key: Option<fontelle_types::KeyScale>) {
+        // A chosen key change is what the boxes edit: its key and nothing
+        // else — the open clip may be nowhere near it.
+        if let Some(bar) = self.key_selected {
+            if let Some(doc) = &mut self.options.document {
+                doc.put_key_change(bar, key);
+                doc.end_gesture();
+            }
+            self.refresh_studio();
+            self.refresh_title();
+            self.tree.invalidate(TIMELINE);
+            self.tree.invalidate(PANEL);
+            return;
+        }
         let (fitted, paths) = match key.as_ref().and_then(crate::canvas::RollScale::of) {
             Some(scale) if !self.key_map.is_named() => self
                 .options
@@ -28395,4 +29396,13 @@ impl WindowApp {
 /// The window `fontelle` opens when it is run with no arguments.
 pub fn run() -> Result<WindowApp, WindowError> {
     run_window(WindowOptions::default())
+}
+
+/// Whether an audio clip's knob can have a lane (board report #54): its
+/// level and its place in the stereo field.
+fn audio_knob_automates(field: crate::canvas::AudioField) -> bool {
+    matches!(
+        field,
+        crate::canvas::AudioField::Gain | crate::canvas::AudioField::Pan
+    )
 }

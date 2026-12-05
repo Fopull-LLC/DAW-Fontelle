@@ -69,6 +69,18 @@ impl MasterCheck {
 
 static CHECK_POSITIONS: [&str; 4] = ["off", "mono", "phone", "laptop"];
 
+/// What a whole song measured going into the leveler: what sets its gain
+/// once it is known (Ty, 2026-11-13: *"raise the average of the song until
+/// the average loudness is right"*).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MasterSong {
+    /// The song's integrated loudness (ITU-R BS.1770, gated), in LUFS.
+    pub lufs: f32,
+    /// How much of the leveler's gain the ceiling took back on average, in
+    /// dB — made up, a little, so a song a limiter has to hold still lands.
+    pub loss_db: f32,
+}
+
 /// The whole chain's settings. See the module.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MasterConfig {
@@ -105,6 +117,11 @@ pub struct MasterConfig {
     pub ceiling_db: f32,
     /// The limiter's release.
     pub release_ms: f32,
+    /// The song as last measured, when it has been — the leveler's gain is
+    /// `target_lufs` less this. Not a knob: it belongs to the song, so a
+    /// preset chosen keeps it (`EffectConfig::apply_preset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song: Option<MasterSong>,
     #[serde(default = "all_wet")]
     pub mix: f32,
 }
@@ -134,6 +151,7 @@ impl MasterConfig {
             target_lufs: -14.0,
             ceiling_db: -1.0,
             release_ms: 80.0,
+            song: None,
             mix: 1.0,
         }
     }

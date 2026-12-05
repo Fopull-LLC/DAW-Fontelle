@@ -107,6 +107,10 @@ impl Rig {
             crossfade_in: 0,
             crossfade_out: 0,
             phase: 0,
+            warp: Vec::new(),
+            gain_curve: Vec::new(),
+            pan_curve: Vec::new(),
+            beats: Vec::new(),
             data,
         }
     }
@@ -698,4 +702,226 @@ fn a_stretched_clip_still_repitches_by_varispeed() {
         "the back is silence ({})",
         rms(&out[30_000..48_000])
     );
+}
+
+// ------------------------------------------- stretch that keeps the pitch ---
+//
+// Board report #60 (Ty, 2026-12-03): *"an option for time stretching with
+// stretch mode not just off and resample"*, and 2026-12-04: *"i am trying to
+// just stretch it without having it repitch"*. `Stretch` fills its block the
+// way `Resample` does — so it follows the tempo — and is heard at the file's
+// own pitch, read in the same aligned grains a pitch move with the switch
+// off is.
+
+#[test]
+fn stretch_is_a_third_mode_beside_off_and_resample() {
+    assert_eq!(
+        ClipStretch::ALL.len(),
+        4,
+        "Off, Stretch, Resample, Ignore tempo"
+    );
+    assert!(ClipStretch::ALL.contains(&ClipStretch::Stretch));
+    assert_eq!(ClipStretch::Stretch.label(), "Stretch");
+    let mut clip = AudioClipData::whole(an_asset(an_id()), 1000, 48_000);
+    clip.stretch = ClipStretch::Stretch;
+    // It walks the file in step with the block, as Resample does.
+    assert!((clip.read_ratio(48_000, 48_000.0, 4000) - 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn a_clip_stretched_to_twice_its_length_lasts_the_block_at_its_own_pitch() {
+    let mut rig = rig(sine(220.0, 1.0));
+    let mut data = rig.clip(48_000);
+    data.stretch = ClipStretch::Stretch;
+    let placement = rig.placement(data, 0, 96_000);
+    let out = rig.render(&[placement], 0, 96_000, 512);
+    assert!(
+        rms(&out[86_400..95_000]) > 0.3,
+        "it sounds to the end of its block: {}",
+        rms(&out[86_400..95_000])
+    );
+    let middle = &out[24_000..72_000];
+    assert!(rms(middle) > 0.45, "at its level: {}", rms(middle));
+    let same = power_at(middle, 220.0);
+    let low = power_at(middle, 110.0);
+    assert!(
+        same > low * 30.0,
+        "220 Hz, not the 110 Hz varispeed would give: {same:e} against {low:e}"
+    );
+}
+
+#[test]
+fn a_clip_squeezed_to_half_its_length_ends_with_its_block_at_its_own_pitch() {
+    let mut rig = rig(sine(220.0, 1.0));
+    let mut data = rig.clip(48_000);
+    data.stretch = ClipStretch::Stretch;
+    let placement = rig.placement(data, 0, 24_000);
+    let out = rig.render(&[placement], 0, 30_000, 512);
+    assert!(rms(&out[20_000..23_500]) > 0.3, "it sounds to its end");
+    assert!(rms(&out[24_500..30_000]) < 1e-3, "and not past it");
+    let middle = &out[4_000..20_000];
+    let same = power_at(middle, 220.0);
+    let high = power_at(middle, 440.0);
+    assert!(same > high * 30.0, "{same:e} against {high:e}");
+}
+
+#[test]
+fn a_stretched_clip_still_takes_a_pitch_move_without_changing_length() {
+    let mut rig = rig(sine(220.0, 1.0));
+    let mut data = rig.clip(48_000);
+    data.stretch = ClipStretch::Stretch;
+    data.pitch_semitones = 12.0;
+    let placement = rig.placement(data, 0, 96_000);
+    let out = rig.render(&[placement], 0, 96_000, 512);
+    assert!(rms(&out[86_400..95_000]) > 0.3, "still the whole block");
+    let middle = &out[24_000..72_000];
+    let up = power_at(middle, 440.0);
+    let down = power_at(middle, 220.0);
+    assert!(up > down * 30.0, "{up:e} against {down:e}");
+}
+
+#[test]
+fn a_stretch_that_fits_the_file_exactly_is_the_plain_read() {
+    let mut rig = rig(counting(1000, 48_000));
+    let mut data = rig.clip(1000);
+    data.stretch = ClipStretch::Stretch;
+    let placement = rig.placement(data, 0, 1000);
+    let out = rig.render(&[placement], 0, 1000, 256);
+    for (n, sample) in out.iter().enumerate() {
+        assert!((sample - n as f32).abs() < 1e-3, "frame {n} read {sample}");
+    }
+}
+
+// ------------------------------------- following the tempo inside a clip ---
+//
+// Board report #60: a following clip over a tempo change is read by its
+// ticks — the sequencer hands the player where each change falls in the
+// block (`AudioPlacement::warp`, as reference positions), and the file's
+// frame at every sample is read at the reference position the map gives.
+
+#[test]
+fn a_resampled_clip_with_a_warp_reaches_the_middle_of_its_file_at_the_change() {
+    let mut rig = rig(counting(1000, 48_000));
+    let mut data = rig.clip(1000);
+    data.stretch = ClipStretch::Resample;
+    // Three thousand samples; the first half of the file in the first
+    // thousand, the second half in the two thousand after.
+    let mut placement = rig.placement(data, 0, 3000);
+    placement.warp = vec![(1000, 1500.0), (3000, 3000.0)];
+    let out = rig.render(&[placement], 0, 3000, 128);
+    assert!((out[500] - 250.0).abs() < 2.0, "{}", out[500]);
+    assert!((out[1000] - 500.0).abs() < 2.0, "{}", out[1000]);
+    assert!((out[2000] - 750.0).abs() < 2.0, "{}", out[2000]);
+    assert!(out[2990] > 990.0, "{}", out[2990]);
+}
+
+#[test]
+fn a_stretched_clip_with_a_warp_keeps_its_pitch_on_both_sides_of_the_change() {
+    let mut rig = rig(sine(220.0, 2.0));
+    let mut data = rig.clip(96_000);
+    data.stretch = ClipStretch::Stretch;
+    // Half the file in one second (twice as fast), half in three (two
+    // thirds the speed) — the pitch is the file's in both.
+    let mut placement = rig.placement(data, 0, 4 * 48_000);
+    placement.warp = vec![(48_000, 96_000.0), (4 * 48_000, 4.0 * 48_000.0)];
+    let out = rig.render(&[placement], 0, 4 * 48_000, 512);
+    for part in [&out[6_000..42_000], &out[60_000..180_000]] {
+        let same = power_at(part, 220.0);
+        let wrong = power_at(part, 440.0).max(power_at(part, 147.0));
+        assert!(same > wrong * 30.0, "{same:e} against {wrong:e}");
+        assert!(rms(part) > 0.4, "at its level: {}", rms(part));
+    }
+}
+
+// ------------------------------------------ a clip's knobs, automated ---
+//
+// Board report #54: a lane on a clip's gain or pan arrives as a curve on its
+// placement (`AudioPlacement::gain_curve`, `pan_curve`), in song samples, and
+// the player follows it sample by sample instead of the knob's one value.
+
+#[test]
+fn a_gain_curve_rides_the_clip_up_from_silence() {
+    let mut r = rig(counting(4000, 48_000));
+    let data = r.clip(4000);
+    let mut placement = r.placement(data, 0, 4000);
+    placement.gain_curve = vec![(0, 0.0), (2000, 1.0)];
+    let out = r.render(&[placement], 0, 4000, 128);
+    assert!(out[10].abs() < 0.1, "{}", out[10]);
+    // Half way up the ramp, half the file's value.
+    assert!((out[1000] - 500.0).abs() < 5.0, "{}", out[1000]);
+    assert!(
+        (out[3000] - 3000.0).abs() < 5.0,
+        "held after: {}",
+        out[3000]
+    );
+}
+
+#[test]
+fn a_pan_curve_moves_the_clip_from_the_left_to_the_right() {
+    let mut r = rig(counting(1000, 48_000));
+    let data = r.clip(1000);
+    let mut placement = r.placement(data, 0, 1000);
+    placement.pan_curve = vec![(0, -1.0), (1000, 1.0)];
+    let placements = vec![placement];
+    let mut left = vec![0.0f32; 1000];
+    let mut right = vec![0.0f32; 1000];
+    let mut outputs: [&mut [f32]; 2] = [&mut left, &mut right];
+    let mut ctx = ProcessContext {
+        inputs: &[],
+        outputs: &mut outputs,
+        all_events: &[],
+        cut_events: &[],
+        live_events: &[],
+        audio: &placements,
+        node: r.node_id,
+        transport: TransportSnapshot {
+            state: TransportState::Playing,
+            position_sample: 0,
+            bpm: 120.0,
+            ..Default::default()
+        },
+        sample_range: 0..1000,
+    };
+    r.node.process(&mut ctx);
+    assert!(
+        right[20].abs() < 0.05 * left[20].abs() + 1e-3,
+        "starts left"
+    );
+    assert!(
+        left[990].abs() < 0.05 * right[990].abs() + 1e-3,
+        "ends right"
+    );
+}
+
+/// A clip at its own speed, slowed with the song (Ty, 2026-12-04): read at
+/// three quarters of the rate, its file reaches each beat on the song's
+/// beat — and its pitch is still the file's.
+#[test]
+fn a_clip_at_its_own_speed_with_a_warp_is_slowed_at_its_own_pitch() {
+    let mut rig = rig(sine(220.0, 1.0));
+    let data = rig.clip(48_000);
+    // 120 to 90: one second of file over four thirds of a second.
+    let mut placement = rig.placement(data, 0, 64_000);
+    placement.warp = vec![(64_000, 48_000.0)];
+    let out = rig.render(&[placement], 0, 64_000, 512);
+    assert!(
+        rms(&out[60_000..63_000]) > 0.3,
+        "it sounds to the end of its block: {}",
+        rms(&out[60_000..63_000])
+    );
+    let middle = &out[8_000..56_000];
+    let same = power_at(middle, 220.0);
+    let slowed = power_at(middle, 165.0);
+    assert!(same > slowed * 30.0, "{same:e} against {slowed:e}");
+}
+
+/// *Ignore tempo* reads the file at its own rate, as `Off` does: the block is
+/// a window onto it.
+#[test]
+fn ignore_tempo_reads_at_the_files_own_rate() {
+    let mut clip = AudioClipData::whole(an_asset(an_id()), 1000, 48_000);
+    clip.stretch = ClipStretch::IgnoreTempo;
+    assert!(!clip.stretch.follows_block());
+    assert!((clip.read_ratio(48_000, 48_000.0, 4000) - 1.0).abs() < 1e-9);
+    assert_eq!(ClipStretch::IgnoreTempo.label(), "Ignore tempo");
 }

@@ -970,6 +970,10 @@ pub fn note_at_tick(
 /// leave holes wherever the hand was a pixel out.
 pub const LANE_BRUSH_PX: f32 = 5.0;
 
+/// How close two bars' tops are, in points, to count as one level: a
+/// press on one takes the other with it.
+const LEVEL_BARS_PX: f32 = 2.0;
+
 /// Every note whose bar in the property lane stands between `from` and `to`.
 ///
 /// > *"its hard to actually edit multiple notes velocities at once or in a
@@ -1912,6 +1916,12 @@ enum Gesture {
         /// What was last written, so a pointer standing still asks for
         /// nothing new — the same rule the arrangement's fade drag keeps.
         applied: Vec<(NoteId, i32)>,
+        /// The one note a press took, and the x it was pressed at: a drag
+        /// straight up and down stays on it, and becomes a stroke only once
+        /// the hand moves off sideways (board report #52).
+        /// The notes are those whose bars stood level under the press — one,
+        /// or a chord's bars standing on each other.
+        single: Option<(Vec<NoteId>, f32)>,
     },
     /// Dragging the seam between the grid and the lane. The lane's height is
     /// the window's to apply — the roll only says a drag is in progress, so a
@@ -3084,19 +3094,46 @@ impl PianoRoll {
         let under = notes_in_lane_span(&self.view, grid, notes, x, x);
         let selected = under.iter().any(|id| self.selection.contains(id));
         let locked = selected.then(|| self.selection.clone());
-        let ids = match &locked {
-            Some(selection) => selection.clone(),
-            // What the stroke starts on becomes the selection, the way a press
-            // on the grid does: the bars you just drew are the ones the next
-            // Ctrl+C or nudge is about. **Only when it started on something** —
-            // a stroke that begins in a rest is still a stroke, and dropping
-            // the selection because the hand started in a gap is not what
-            // anybody asked for.
-            None if under.is_empty() => Vec::new(),
+        // Under the pointer with nothing selected there: the bar whose top
+        // is nearest the pointer — not every bar in the column, which made
+        // two overlapping notes impossible to set apart (board report #52:
+        // *"will often just switch to editing that value of the other
+        // overlapping note instead especially if its bigger"*). Bars standing
+        // level with it come too: a chord's, drawn on top of each other, is
+        // still the whole chord.
+        let single = match &locked {
+            Some(_) => None,
             None => {
-                self.selection = under.clone();
-                under
+                let near: Vec<(NoteId, f32)> = under
+                    .iter()
+                    .copied()
+                    .filter_map(|id| {
+                        let note = notes.get(id)?;
+                        let value = self.lane_property.of(note);
+                        let top = lane_y_of_value(self.lane_property, lane, value);
+                        Some((id, (top - y).abs()))
+                    })
+                    .collect();
+                let best = near.iter().map(|(_, d)| *d).fold(f32::INFINITY, f32::min);
+                let ids: Vec<NoteId> = near
+                    .into_iter()
+                    .filter(|(_, d)| *d <= best + LEVEL_BARS_PX)
+                    .map(|(id, _)| id)
+                    .collect();
+                (!ids.is_empty()).then_some((ids, x))
             }
+        };
+        let ids = match (&locked, &single) {
+            (Some(selection), _) => selection.clone(),
+            // What the press starts on becomes the selection, the way a press
+            // on the grid does: the bar you just set is the one the next
+            // Ctrl+C or nudge is about. **Only when it started on something**
+            // — a stroke that begins in a rest is still a stroke.
+            (None, Some((ids, _))) => {
+                self.selection = ids.clone();
+                ids.clone()
+            }
+            (None, None) => Vec::new(),
         };
         let value = lane_value_of_y(self.lane_property, lane, y);
         let wanted: Vec<(NoteId, i32)> = ids.into_iter().map(|id| (id, value)).collect();
@@ -3106,6 +3143,7 @@ impl PianoRoll {
             // What the press wrote, so the first mouse-move — which lands on
             // the same pixel more often than not — asks for nothing again.
             applied: wanted.clone(),
+            single,
         };
         self.lane_edits(wanted)
     }
@@ -3132,18 +3170,33 @@ impl PianoRoll {
             locked,
             last,
             applied,
+            single,
         } = &self.gesture
         else {
             return Vec::new();
         };
-        let (locked, last, applied) = (locked.clone(), *last, applied.clone());
+        let (locked, mut last, applied) = (locked.clone(), *last, applied.clone());
         let property = self.lane_property;
-        let wanted: Vec<(NoteId, i32)> = match &locked {
-            Some(selection) => {
+        // Off sideways, past the brush: the press's one note lets go and the
+        // stroke starts from where it was pressed.
+        let single = match single.clone() {
+            Some((ids, from)) if (x - from).abs() <= LANE_BRUSH_PX * 2.0 => Some((ids, from)),
+            Some((_, from)) => {
+                last.0 = from;
+                None
+            }
+            None => None,
+        };
+        let wanted: Vec<(NoteId, i32)> = match (&locked, &single) {
+            (Some(selection), _) => {
                 let value = lane_value_of_y(property, lane, y);
                 selection.iter().map(|id| (*id, value)).collect()
             }
-            None => notes_in_lane_span(&self.view, grid, notes, last.0, x)
+            (None, Some((ids, _))) => {
+                let value = lane_value_of_y(property, lane, y);
+                ids.iter().map(|id| (*id, value)).collect()
+            }
+            (None, None) => notes_in_lane_span(&self.view, grid, notes, last.0, x)
                 .into_iter()
                 .map(|id| {
                     let at = notes
@@ -3163,6 +3216,7 @@ impl PianoRoll {
             } else {
                 wanted.clone()
             },
+            single,
         };
         if repeat {
             return Vec::new();

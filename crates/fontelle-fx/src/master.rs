@@ -7,15 +7,36 @@
 //! things of its own: the bass's harmonics for small speakers, the leveler
 //! that rides the gain to a loudness, and the checks.
 //!
-//! **The leveler measures what comes out**, after the limiter: an integral
-//! controller on the output's K-weighted loudness (ITU-R BS.1770). Measuring
-//! the input would put a song squeezed by the limiter under its target and
-//! never notice; measuring the output is what lands it there.
+//! **The leveler is one gain for the whole song** (Ty, 2026-11-13: *"the
+//! master shouldnt be raising quiet intros and stuff it needs to work how
+//! people would expect and want it to like raise the average of the song
+//! until the average loudness is right"*). It used to ride a 0.6 s window,
+//! which lifted every quiet intro by 19 dB and slammed the limiter when the
+//! chorus came. Now it is what a mastering engineer does: measure the song's
+//! integrated loudness the way a streaming service will (ITU-R BS.1770,
+//! gated, so the quiet parts do not drag the average down), and set the one
+//! gain that puts that average on the target — the intro stays as far under
+//! the chorus as it was mixed.
+//!
+//! What it measures the song by, first that holds:
+//!
+//! 1. a measure held for it (`hold_song`) — an export's second pass;
+//! 2. the config's `song` — the last whole-song measure, saved with it;
+//! 3. what it has heard while playing ([`SongMeter`]), once it has heard
+//!    [`MIN_HEARD_S`] of sound — moving slowly, and never forgetting it on a
+//!    transport stop or a graph rebuild.
+//!
+//! The ceiling takes some of a big gain back; the measure says how much on
+//! average (`MasterSong::loss_db`) and up to [`MAX_LOSS_MAKEUP_DB`] of it is
+//! made up.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use fontelle_dsp::{SvfFilter, SvfMode};
 use fontelle_types::{
     BandChannel, BandType, CompressorConfig, DetectionMode, EqConfig, MasterCheck, MasterConfig,
-    WidthConfig,
+    MasterSong, WidthConfig,
 };
 
 use crate::{Compressor, Limiter, LimiterConfig, ParametricEq, Width};
@@ -26,18 +47,33 @@ const MAX_CHANNELS: usize = 2;
 /// target is somebody's choice, not a level to fix.
 const MAX_LEVEL_DB: f32 = 24.0;
 
-/// How fast the leveler closes on the target, per second, per dB away — and
-/// the fastest it moves at all.
-const LEVEL_RATE: f32 = 1.6;
-const LEVEL_MAX_DB_PER_S: f32 = 10.0;
+/// How much sound the leveler hears, playing, before it trusts what it has
+/// heard enough to move, in seconds.
+pub const MIN_HEARD_S: f32 = 3.0;
 
-/// The output loudness's averaging, in seconds: longer than a beat so a kick
-/// does not pump it, short enough to follow a song's sections.
-const LOUDNESS_TAU_S: f32 = 0.6;
+/// The most of the ceiling's take-back the leveler makes up, in dB. More
+/// would chase a target the limiter cannot reach by limiting harder.
+pub const MAX_LOSS_MAKEUP_DB: f32 = 3.0;
 
-/// Under this the output is silence (a gap, a fade's end): the gain holds
-/// rather than climbing to make nothing loud.
-const SILENCE_LUFS: f32 = -55.0;
+/// How fast the gain moves, in dB a second: playing on what it has heard,
+/// slowly, because that measure is still growing; on a measure, quickly,
+/// because the only thing that moves it then is somebody turning the target.
+const LIVE_DB_PER_S: f32 = 2.0;
+const MEASURED_DB_PER_S: f32 = 12.0;
+
+/// BS.1770's blocks: 400 ms, on a 100 ms hop; short-term is 3 s.
+const HOP_S: f32 = 0.1;
+const BLOCK_HOPS: usize = 4;
+const SHORT_TERM_HOPS: usize = 30;
+
+/// How long what was heard is remembered while playing, in seconds of
+/// sound: the old parts of a song that has since been edited fade out.
+const MEMORY_S: f32 = 600.0;
+
+/// The meter's bins: a tenth of a LU from the absolute gate up.
+const GATE_LUFS: f32 = -70.0;
+const BIN_LU: f32 = 0.1;
+const BINS: usize = 800;
 
 /// Where *small speakers* takes the bass from, and where it puts its
 /// harmonics.
@@ -102,6 +138,134 @@ impl Biquad {
     }
 }
 
+/// What a Master has heard of the song while playing: BS.1770's gated
+/// blocks as two histograms, one of what goes into the leveler and one of
+/// what comes out of the ceiling referred back to before the gain — the
+/// difference is what the ceiling took.
+///
+/// Atomics with a single writer (the audio thread) so it can be shared:
+/// the session keeps it in the insert's `MasterTap` across graph rebuilds,
+/// and a transport stop does not touch it (INVARIANT 1: no lock, no
+/// allocation after `new`).
+pub struct SongMeter {
+    input: Box<[AtomicU32]>,
+    output: Box<[AtomicU32]>,
+}
+
+impl Default for SongMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SongMeter {
+    pub fn new() -> Self {
+        let bins = || (0..BINS).map(|_| AtomicU32::new(0)).collect::<Box<[_]>>();
+        Self {
+            input: bins(),
+            output: bins(),
+        }
+    }
+
+    /// **RT.** One 400 ms block: what went in and what came out (already
+    /// referred back by the gain). Older blocks fade by [`MEMORY_S`].
+    fn add(&self, input_lufs: f32, output_lufs: f32) {
+        if input_lufs <= GATE_LUFS {
+            return;
+        }
+        let fade = (-HOP_S / MEMORY_S).exp();
+        for bins in [&self.input, &self.output] {
+            for bin in bins.iter() {
+                let w = f32::from_bits(bin.load(Ordering::Relaxed));
+                if w > 0.0 {
+                    bin.store((w * fade).to_bits(), Ordering::Relaxed);
+                }
+            }
+        }
+        for (bins, lufs) in [(&self.input, input_lufs), (&self.output, output_lufs)] {
+            if lufs > GATE_LUFS {
+                let bin = &bins[bin_of(lufs)];
+                let w = f32::from_bits(bin.load(Ordering::Relaxed));
+                bin.store((w + 1.0).to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Seconds of sound heard (what passed the absolute gate), faded.
+    pub fn heard_s(&self) -> f32 {
+        self.input
+            .iter()
+            .map(|b| f32::from_bits(b.load(Ordering::Relaxed)))
+            .sum::<f32>()
+            * HOP_S
+    }
+
+    /// The song as heard, once enough of it has been.
+    pub fn song(&self) -> Option<MasterSong> {
+        if self.heard_s() < MIN_HEARD_S {
+            return None;
+        }
+        let lufs = integrated(&self.input)?;
+        let out = integrated(&self.output).unwrap_or(lufs);
+        Some(MasterSong {
+            lufs,
+            loss_db: (lufs - out).max(0.0),
+        })
+    }
+
+    /// The song's loudness as it comes out of the ceiling, before the gain.
+    pub fn output_integrated(&self) -> Option<f32> {
+        integrated(&self.output)
+    }
+
+    /// Forgets the song.
+    pub fn clear(&self) {
+        for bin in self.input.iter().chain(self.output.iter()) {
+            bin.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+fn bin_of(lufs: f32) -> usize {
+    (((lufs - GATE_LUFS) / BIN_LU) as usize).min(BINS - 1)
+}
+
+fn bin_power(index: usize) -> f64 {
+    let lufs = GATE_LUFS + (index as f32 + 0.5) * BIN_LU;
+    10f64.powf(f64::from(lufs + 0.691) / 10.0)
+}
+
+fn power_lufs(power: f64) -> f32 {
+    (-0.691 + 10.0 * power.max(1e-20).log10()) as f32
+}
+
+/// BS.1770-4's integrated loudness of one histogram: the mean power of the
+/// blocks over the absolute gate, then of those within 10 LU of that.
+fn integrated(bins: &[AtomicU32]) -> Option<f32> {
+    let weight = |i: usize| f64::from(f32::from_bits(bins[i].load(Ordering::Relaxed)));
+    let mean_from = |first: usize| {
+        // Each bin a tenth of a LU up from the last: a multiply rather than
+        // a power per bin, ten times a second on the audio thread.
+        let step = 10f64.powf(f64::from(BIN_LU) / 10.0);
+        let (mut sum, mut count, mut power) = (0.0, 0.0, bin_power(first));
+        for i in first..BINS {
+            let w = weight(i);
+            sum += w * power;
+            count += w;
+            power *= step;
+        }
+        (count > 0.0).then(|| sum / count)
+    };
+    let absolute = power_lufs(mean_from(0)?);
+    let gate = absolute - 10.0;
+    let first = if gate <= GATE_LUFS {
+        0
+    } else {
+        bin_of(gate) + 1
+    };
+    Some(power_lufs(mean_from(first.min(BINS - 1))?))
+}
+
 /// The quietest a reading says, in LUFS: below it the master is silent.
 pub const MASTER_SILENT_LUFS: f32 = -70.0;
 
@@ -109,24 +273,47 @@ pub const MASTER_SILENT_LUFS: f32 = -70.0;
 /// readout on master would be good"*).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MasterReading {
-    /// How loud it comes out, K-weighted over the leveler's own 0.6 s
-    /// window — what the leveler steers by, so the two never disagree.
-    pub loudness_lufs: f32,
-    /// How far the leveler is riding the song, in dB: up is positive.
+    /// How loud it comes out over the last 400 ms (BS.1770's momentary).
+    pub momentary_lufs: f32,
+    /// Over the last 3 s (short-term) — what a loudness meter's needle is.
+    pub short_term_lufs: f32,
+    /// The song's loudness as it comes out: what a streaming service would
+    /// measure the export at.
+    pub integrated_lufs: f32,
+    /// The leveler's gain, in dB: up is positive.
     pub level_db: f32,
     /// The most the ceiling held it down since the last reading, in
     /// positive dB.
     pub reduction_db: f32,
+    /// The loudest sample out since the last reading, in dBFS.
+    pub peak_db: f32,
+    /// Left against right over the last 400 ms: 1 the same, 0 unrelated, −1
+    /// one the other upside down (gone in mono).
+    pub correlation: f32,
+    /// Whether the gain is set from a whole-song measure (`song` or a held
+    /// one) rather than from what it has heard so far.
+    pub measured: bool,
+    /// Seconds of the song it has heard while playing.
+    pub heard_s: f32,
 }
 
 impl MasterReading {
     /// Nothing played yet.
     pub const SILENT: Self = Self {
-        loudness_lufs: MASTER_SILENT_LUFS,
+        momentary_lufs: MASTER_SILENT_LUFS,
+        short_term_lufs: MASTER_SILENT_LUFS,
+        integrated_lufs: MASTER_SILENT_LUFS,
         level_db: 0.0,
         reduction_db: 0.0,
+        peak_db: SILENT_PEAK_DB,
+        correlation: 0.0,
+        measured: false,
+        heard_s: 0.0,
     };
 }
+
+/// The quietest peak a reading says, in dBFS.
+pub const SILENT_PEAK_DB: f32 = -90.0;
 
 /// The mastering chain. See the module.
 pub struct Master {
@@ -142,11 +329,43 @@ pub struct Master {
     harmonics_high: [SvfFilter; 2],
     harmonics_low: [SvfFilter; 2],
     // ---- the leveler
+    /// K-weighting for what goes in (`*_in`) and what comes out.
     k_shelf: [Biquad; MAX_CHANNELS],
     k_high: [Biquad; MAX_CHANNELS],
-    /// The output's K-weighted power, averaged.
-    power: f32,
+    k_shelf_in: [Biquad; MAX_CHANNELS],
+    k_high_in: [Biquad; MAX_CHANNELS],
     level_db: f32,
+    song_meter: Arc<SongMeter>,
+    held: Option<MasterSong>,
+    /// The config's measure, as the last block saw it.
+    config_song: Option<MasterSong>,
+    /// The next block lands on its gain at once: just prepared or reset.
+    snap: bool,
+    /// An export's first pass: unity gain, so the song is measured as it is.
+    measuring: bool,
+    /// What the song meter says, read once a hop rather than every block:
+    /// the song as heard, its loudness out of the ceiling, how much heard.
+    live_song: Option<MasterSong>,
+    live_out: Option<f32>,
+    live_heard_s: f32,
+    // ---- the hops: running sums, and the last hops' powers
+    hop_frames: usize,
+    hop_at_in: usize,
+    hop_at_out: usize,
+    sum_in: f64,
+    sum_out: f64,
+    sum_lr: f64,
+    sum_ll: f64,
+    sum_rr: f64,
+    /// Input hops finished but not yet met by their output hop.
+    pending_in: [f64; 8],
+    pending: usize,
+    hops_in: [f64; BLOCK_HOPS],
+    hops_out: [f64; SHORT_TERM_HOPS],
+    hops_corr: [[f64; 3]; BLOCK_HOPS],
+    hop_index: usize,
+    hops_seen: usize,
+    peak: f32,
     // ---- the checks
     check_filters: [[SvfFilter; 4]; MAX_CHANNELS],
 }
@@ -172,8 +391,33 @@ impl Master {
             harmonics_low: [SvfFilter::new(), SvfFilter::new()],
             k_shelf: [Biquad::default(); MAX_CHANNELS],
             k_high: [Biquad::default(); MAX_CHANNELS],
-            power: 0.0,
+            k_shelf_in: [Biquad::default(); MAX_CHANNELS],
+            k_high_in: [Biquad::default(); MAX_CHANNELS],
             level_db: 0.0,
+            song_meter: Arc::new(SongMeter::new()),
+            held: None,
+            config_song: None,
+            snap: true,
+            measuring: false,
+            live_song: None,
+            live_out: None,
+            live_heard_s: 0.0,
+            hop_frames: 4_800,
+            hop_at_in: 0,
+            hop_at_out: 0,
+            sum_in: 0.0,
+            sum_out: 0.0,
+            sum_lr: 0.0,
+            sum_ll: 0.0,
+            sum_rr: 0.0,
+            pending_in: [0.0; 8],
+            pending: 0,
+            hops_in: [0.0; BLOCK_HOPS],
+            hops_out: [0.0; SHORT_TERM_HOPS],
+            hops_corr: [[0.0; 3]; BLOCK_HOPS],
+            hop_index: 0,
+            hops_seen: 0,
+            peak: 0.0,
             check_filters: Default::default(),
         }
     }
@@ -189,8 +433,40 @@ impl Master {
         for c in 0..MAX_CHANNELS {
             self.k_shelf[c] = Biquad::high_shelf(self.sample_rate, 1_681.97, 3.999_84);
             self.k_high[c] = Biquad::high_pass(self.sample_rate, 38.135, 0.500_33);
+            self.k_shelf_in[c] = self.k_shelf[c];
+            self.k_high_in[c] = self.k_high[c];
         }
+        self.hop_frames = ((self.sample_rate * HOP_S) as usize).max(1);
         self.reset();
+    }
+
+    /// Hears the song into `meter` — one the session keeps across graph
+    /// rebuilds, so a new Master remembers what the last one heard.
+    pub fn share_song_meter(&mut self, meter: Arc<SongMeter>) {
+        self.song_meter = meter;
+    }
+
+    /// Sets the gain from `song` whatever the config says — an export's
+    /// second pass, holding its first pass's measure.
+    pub fn hold_song(&mut self, song: Option<MasterSong>) {
+        if self.held != song {
+            self.held = song;
+            self.snap = true;
+        }
+    }
+
+    /// Holds the gain at unity while the song is measured — an export's
+    /// first pass — and lets go after.
+    pub fn set_measuring(&mut self, measuring: bool) {
+        if self.measuring != measuring {
+            self.measuring = measuring;
+            self.snap = true;
+        }
+    }
+
+    /// The song as heard while playing, once enough has been.
+    pub fn song_measure(&self) -> Option<MasterSong> {
+        self.song_meter.song()
     }
 
     pub fn reset(&mut self) {
@@ -207,14 +483,42 @@ impl Master {
             f.reset();
         }
         for c in 0..MAX_CHANNELS {
-            self.k_shelf[c].z = [0.0; 2];
-            self.k_high[c].z = [0.0; 2];
+            for k in [
+                &mut self.k_shelf[c],
+                &mut self.k_high[c],
+                &mut self.k_shelf_in[c],
+                &mut self.k_high_in[c],
+            ] {
+                k.z = [0.0; 2];
+            }
             for f in &mut self.check_filters[c] {
                 f.reset();
             }
         }
-        self.power = 0.0;
-        self.level_db = 0.0;
+        // The hops start again; **the song does not** — a stop is not an
+        // edit, and playing again from anywhere is the same song.
+        self.hop_at_in = 0;
+        self.hop_at_out = 0;
+        self.sum_in = 0.0;
+        self.sum_out = 0.0;
+        self.sum_lr = 0.0;
+        self.sum_ll = 0.0;
+        self.sum_rr = 0.0;
+        self.pending = 0;
+        self.hops_in = [0.0; BLOCK_HOPS];
+        self.hops_out = [0.0; SHORT_TERM_HOPS];
+        self.hops_corr = [[0.0; 3]; BLOCK_HOPS];
+        self.hops_seen = 0;
+        self.peak = 0.0;
+        self.read_song_meter();
+        self.snap = true;
+    }
+
+    /// The song meter's answers, kept for a hop.
+    fn read_song_meter(&mut self) {
+        self.live_song = self.song_meter.song();
+        self.live_out = self.song_meter.output_integrated();
+        self.live_heard_s = self.song_meter.heard_s();
     }
 
     /// The limiter's look-ahead: the whole chain's latency.
@@ -227,14 +531,51 @@ impl Master {
         self.level_db
     }
 
-    /// What it is doing now. Takes the ceiling's most-held, so each reading
-    /// says what happened since the last one.
+    /// What it is doing now. Takes the ceiling's most-held and the peak, so
+    /// each reading says what happened since the last one.
     pub fn reading(&mut self) -> MasterReading {
-        let loudness = -0.691 + 10.0 * self.power.max(1e-12).log10();
+        // The last `n` hops' mean power, newest first round the ring — no
+        // collecting: this runs on the audio thread every block.
+        let seen = self.hops_seen;
+        let at = self.hop_index;
+        let recent = |n: usize, hops: &[f64]| -> f32 {
+            let n = n.min(seen);
+            if n == 0 {
+                return MASTER_SILENT_LUFS;
+            }
+            let len = hops.len();
+            let sum: f64 = (0..n).map(|k| hops[(at + len - 1 - k) % len]).sum();
+            power_lufs(sum / n as f64).max(MASTER_SILENT_LUFS)
+        };
+        let momentary = recent(BLOCK_HOPS, &self.hops_out);
+        let short_term = recent(SHORT_TERM_HOPS, &self.hops_out);
+        let [lr, ll, rr] = self
+            .hops_corr
+            .iter()
+            .fold([0.0; 3], |a, h| [a[0] + h[0], a[1] + h[1], a[2] + h[2]]);
+        let correlation = if ll > 1e-12 && rr > 1e-12 {
+            (lr / (ll * rr).sqrt()).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let integrated = self.live_out.map_or(MASTER_SILENT_LUFS, |out| {
+            (out + self.level_db).max(MASTER_SILENT_LUFS)
+        });
+        let peak = std::mem::take(&mut self.peak);
         MasterReading {
-            loudness_lufs: loudness.max(MASTER_SILENT_LUFS),
+            momentary_lufs: momentary,
+            short_term_lufs: short_term,
+            integrated_lufs: integrated,
             level_db: self.level_db,
             reduction_db: self.limiter.take_max_reduction_db(),
+            peak_db: if peak > 0.0 {
+                (20.0 * peak.log10()).max(SILENT_PEAK_DB)
+            } else {
+                SILENT_PEAK_DB
+            },
+            correlation,
+            measured: self.held.is_some() || self.config_song.is_some(),
+            heard_s: self.live_heard_s,
         }
     }
 
@@ -289,7 +630,9 @@ impl Master {
             }
         }
 
-        // 6: the leveler's gain, then the ceiling.
+        // 6: what goes into the leveler, the leveler's gain, the ceiling,
+        // and what comes out.
+        self.measure_in(channels);
         let gain = 10f32.powf(self.level_db / 20.0);
         if (gain - 1.0).abs() > 1e-6 {
             for channel in channels.iter_mut() {
@@ -300,41 +643,143 @@ impl Master {
         }
         self.limiter_config = limiter_config(config);
         self.limiter.process(channels, None, &self.limiter_config);
+        self.measure_out(channels);
+        self.config_song = config.song;
+        self.steer(config, frames as f32 / sr);
 
-        // The output's loudness, and the leveler's next step toward the
-        // target.
-        let mut sum = 0.0f32;
-        for (c, channel) in channels.iter().enumerate().take(MAX_CHANNELS) {
-            for v in channel.iter() {
-                let k = self.k_high[c].process(self.k_shelf[c].process(*v));
-                sum += k * k;
-            }
-        }
+        // The checks, last: what a mono system, a phone or a laptop makes of
+        // the master. For listening — Off is the only setting worth exporting.
+        self.check(channels, config.check);
+    }
+
+    /// The K-weighted power of what goes into the leveler, summed into the
+    /// hop; a finished hop waits for its output hop in `pending_in`.
+    fn measure_in(&mut self, channels: &[&mut [f32]]) {
+        let frames = channels[0].len();
         // A mono insert measures its one side as both, as BS.1770 sums them.
         let sides = if channels.len() > 1 { 1.0 } else { 2.0 };
-        let block_power = sides * sum / frames.max(1) as f32;
-        let dt = frames as f32 / sr;
-        let blend = 1.0 - (-dt / LOUDNESS_TAU_S).exp();
-        self.power += (block_power - self.power) * blend;
-        if config.auto_level {
-            let loudness = -0.691 + 10.0 * self.power.max(1e-12).log10();
-            if loudness > SILENCE_LUFS {
-                let step = ((config.target_lufs - loudness) * LEVEL_RATE)
-                    .clamp(-LEVEL_MAX_DB_PER_S, LEVEL_MAX_DB_PER_S)
-                    * dt;
-                self.level_db = (self.level_db + step).clamp(-MAX_LEVEL_DB, MAX_LEVEL_DB);
+        for i in 0..frames {
+            let mut power = 0.0f64;
+            for (c, channel) in channels.iter().enumerate().take(MAX_CHANNELS) {
+                let k = self.k_high_in[c].process(self.k_shelf_in[c].process(channel[i]));
+                power += f64::from(k * k);
             }
+            self.sum_in += power * sides;
+            self.hop_at_in += 1;
+            if self.hop_at_in >= self.hop_frames {
+                if self.pending < self.pending_in.len() {
+                    self.pending_in[self.pending] = self.sum_in / self.hop_frames as f64;
+                    self.pending += 1;
+                }
+                self.sum_in = 0.0;
+                self.hop_at_in = 0;
+            }
+        }
+    }
+
+    /// What comes out of the ceiling: loudness, peak and correlation, per
+    /// hop; at each hop's end the 400 ms block goes to the song meter.
+    fn measure_out(&mut self, channels: &[&mut [f32]]) {
+        let frames = channels[0].len();
+        let stereo = channels.len() > 1;
+        let sides = if stereo { 1.0 } else { 2.0 };
+        for i in 0..frames {
+            let l = channels[0][i];
+            let r = if stereo { channels[1][i] } else { l };
+            self.peak = self.peak.max(l.abs()).max(r.abs());
+            let mut power = 0.0f64;
+            for (c, channel) in channels.iter().enumerate().take(MAX_CHANNELS) {
+                let k = self.k_high[c].process(self.k_shelf[c].process(channel[i]));
+                power += f64::from(k * k);
+            }
+            self.sum_out += power * sides;
+            self.sum_lr += f64::from(l * r);
+            self.sum_ll += f64::from(l * l);
+            self.sum_rr += f64::from(r * r);
+            self.hop_at_out += 1;
+            if self.hop_at_out >= self.hop_frames {
+                self.finish_hop();
+            }
+        }
+    }
+
+    fn finish_hop(&mut self) {
+        let n = self.hop_frames as f64;
+        let input = if self.pending > 0 {
+            let first = self.pending_in[0];
+            self.pending_in.copy_within(1..self.pending, 0);
+            self.pending -= 1;
+            first
         } else {
+            0.0
+        };
+        let slot_in = self.hops_seen % BLOCK_HOPS;
+        self.hops_in[slot_in] = input;
+        self.hops_out[self.hop_index] = self.sum_out / n;
+        self.hops_corr[slot_in] = [self.sum_lr / n, self.sum_ll / n, self.sum_rr / n];
+        self.hop_index = (self.hop_index + 1) % SHORT_TERM_HOPS;
+        self.hops_seen += 1;
+        self.sum_out = 0.0;
+        self.sum_lr = 0.0;
+        self.sum_ll = 0.0;
+        self.sum_rr = 0.0;
+        self.hop_at_out = 0;
+        if self.hops_seen >= BLOCK_HOPS {
+            let block_in = self.hops_in.iter().sum::<f64>() / BLOCK_HOPS as f64;
+            let block_out = (0..BLOCK_HOPS)
+                .map(|k| {
+                    self.hops_out[(self.hop_index + SHORT_TERM_HOPS - 1 - k) % SHORT_TERM_HOPS]
+                })
+                .sum::<f64>()
+                / BLOCK_HOPS as f64;
+            // The output referred back to before the gain, so the two
+            // histograms differ by what the ceiling took and nothing else.
+            self.song_meter
+                .add(power_lufs(block_in), power_lufs(block_out) - self.level_db);
+        }
+        self.read_song_meter();
+    }
+
+    /// The gain the song wants, from the first measure that holds.
+    fn wanted(&self, config: &MasterConfig) -> Option<(f32, bool)> {
+        let gain = |song: MasterSong| {
+            config.target_lufs - song.lufs + song.loss_db.min(MAX_LOSS_MAKEUP_DB)
+        };
+        if let Some(song) = self.held.or(config.song) {
+            return Some((gain(song), true));
+        }
+        self.live_song.map(|song| (gain(song), false))
+    }
+
+    /// One block's move of the gain toward what the song wants.
+    fn steer(&mut self, config: &MasterConfig, dt: f32) {
+        if self.measuring {
+            self.level_db = 0.0;
+            return;
+        }
+        if !config.auto_level {
             // Off: back to unity, without a jump.
             self.level_db *= (-dt / 0.05).exp();
             if self.level_db.abs() < 0.01 {
                 self.level_db = 0.0;
             }
+            return;
         }
-
-        // The checks, last: what a mono system, a phone or a laptop makes of
-        // the master. For listening — Off is the only setting worth exporting.
-        self.check(channels, config.check);
+        let Some((want, measured)) = self.wanted(config) else {
+            return;
+        };
+        let want = want.clamp(-MAX_LEVEL_DB, MAX_LEVEL_DB);
+        if std::mem::take(&mut self.snap) {
+            self.level_db = want;
+            return;
+        }
+        let rate = if measured {
+            MEASURED_DB_PER_S
+        } else {
+            LIVE_DB_PER_S
+        };
+        let step = rate * dt;
+        self.level_db += (want - self.level_db).clamp(-step, step);
     }
 
     fn check(&mut self, channels: &mut [&mut [f32]], check: MasterCheck) {

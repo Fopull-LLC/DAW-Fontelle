@@ -83,6 +83,10 @@ impl Rig {
             crossfade_in,
             crossfade_out,
             phase: 0,
+            warp: Vec::new(),
+            gain_curve: Vec::new(),
+            pan_curve: Vec::new(),
+            beats: Vec::new(),
             data: AudioClipData::whole(an_asset(self.asset), length, 48_000),
         }
     }

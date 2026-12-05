@@ -127,6 +127,15 @@ impl SpringScroll {
         self.velocity = 0.0;
     }
 
+    /// Puts the page at `position` exactly, still — even outside the
+    /// content, where the next frame springs it back. What a list's spring
+    /// is set to when something other than the wheel scrolled the list.
+    pub fn place(&mut self, position: f32) {
+        self.position = position;
+        self.motion = Motion::Rest;
+        self.velocity = 0.0;
+    }
+
     /// Glides to `position` within the content, with no give — what a key
     /// asks for: Page Down, End.
     pub fn glide_to(&mut self, position: f32) {

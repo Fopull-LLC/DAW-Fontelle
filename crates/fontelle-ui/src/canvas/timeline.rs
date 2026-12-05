@@ -646,7 +646,9 @@ pub fn clip_notes(block: Rect, visible: Rect, clip: &ClipInfo) -> Vec<Rect> {
                 // A note at or past the period is content the loop does not
                 // contain — the compiler drops it, so drawing it would be a
                 // picture of something the song does not play.
-                if period.is_some_and(|p| note.start >= p) {
+                // Nor one before the front: a trimmed part keeps what its
+                // left edge passed, unplayed (`fontelle_sequencer::compile`).
+                if period.is_some_and(|p| note.start >= p) || note.start < 0 {
                     continue;
                 }
                 let start = base + note.start;
@@ -895,7 +897,8 @@ impl TimelineControl {
             Self::Stretch => {
                 // The key is on the tip, the way Legato's is on its menu row:
                 // a control nobody can find is a control nobody uses.
-                "S \u{2014} an edge drag fits the take to the block; off, it trims"
+                "S \u{2014} what an edge drag does to a take: trims it, stretches it \
+                 keeping its pitch, or resamples it"
             }
             // The two readings of "repeat this" are two buttons on purpose,
             // and the tips are where the difference is said out loud.
@@ -959,7 +962,8 @@ const TIMELINE_TOOLBAR: [(TimelineControl, f32); 14] = [
     (TimelineControl::Snap, 62.0),
     // Beside snap, because it is the same kind of thing: not an action but
     // what the next drag means.
-    (TimelineControl::Stretch, 52.0),
+    // Wide enough for "Resample", the longest of its three words.
+    (TimelineControl::Stretch, 62.0),
     // Loop next to Repeat, deliberately: they are the two readings of "play
     // this again" and seeing them side by side is what teaches the
     // difference. One makes copies you edit separately; the other makes one
@@ -1466,9 +1470,10 @@ pub fn timeline_zoom_y(view: &mut TimelineView, factor: f32) {
 pub enum ClipPart {
     Body,
     RightEdge,
-    /// An **audio** block's left edge: dragged, it trims the front of the
-    /// take in or back out (`ArrangeEdit::TrimStart`). A note or automation
-    /// block has none — its left edge is its body.
+    /// The left edge of an audio block or a part: dragged, it trims the
+    /// front in or back out, or stretches a take that follows its block
+    /// (`ArrangeEdit::TrimStart`). An automation block has none — its left
+    /// edge is its body.
     LeftEdge,
     /// The fade handle at one top corner of an audio block — see
     /// [`fade_anatomy`]. Dragged along the block, it sets how long the fade
@@ -1552,7 +1557,7 @@ pub fn timeline_hit(
             part
         } else if x >= block.right() - handle {
             ClipPart::RightEdge
-        } else if clip.kind == ClipKind::Audio && x <= block.x + handle {
+        } else if has_front_grip(clip) && x <= block.x + handle {
             ClipPart::LeftEdge
         } else if clip.kind == ClipKind::Automation {
             automation_part(block, clip, x, y)
@@ -1565,6 +1570,25 @@ pub fn timeline_hit(
         tick: timeline_x_to_tick(view, layout.grid, x),
         lane: y_to_lane(view, layout.grid, y),
     })
+}
+
+/// What the Stretch chip says: its own name while it is off and while it
+/// keeps the pitch, and "Resample" when an edge drag will move the pitch.
+pub fn stretch_caption(mode: ClipStretch) -> &'static str {
+    match mode {
+        ClipStretch::Off | ClipStretch::Stretch | ClipStretch::IgnoreTempo => {
+            TimelineControl::Stretch.label()
+        }
+        ClipStretch::Resample => ClipStretch::Resample.label(),
+    }
+}
+
+/// Whether a block's left edge is a grip: audio, whose front trims or
+/// stretches, and parts, whose front trims with their notes kept in place
+/// (Ty, 2026-12-04: *"make it so you can do the same from the left as
+/// well"*). An automation block's left edge stays its body.
+fn has_front_grip(clip: &ClipInfo) -> bool {
+    matches!(clip.kind, ClipKind::Audio | ClipKind::Notes)
 }
 
 /// How far past a clip's edge the pointer may be and still take hold of it.
@@ -1609,7 +1633,7 @@ pub fn timeline_grab(
             }
         };
         consider(x - block.right(), ClipPart::RightEdge);
-        if clip.kind == ClipKind::Audio {
+        if has_front_grip(clip) {
             consider(block.x - x, ClipPart::LeftEdge);
         }
     }
@@ -1771,6 +1795,19 @@ pub enum ArrangeEdit {
     SetFadeTension {
         clip: ClipId,
         end: FadeEnd,
+        tension: f32,
+    },
+    /// The same fade on several audio clips at once — the dragged one and
+    /// the rest of the selection (board report #57) — each as its own
+    /// fraction, so the fade lasts as long on each.
+    SetFades {
+        end: FadeEnd,
+        fades: Vec<(ClipId, f32)>,
+    },
+    /// The same bend on several.
+    SetFadeTensions {
+        end: FadeEnd,
+        clips: Vec<ClipId>,
         tension: f32,
     },
     /// Cut each of these clips in two, at the song tick given.
@@ -2018,11 +2055,14 @@ enum Gesture {
         /// The Stretch switch as it was at the press, kept for the reason
         /// `looping` is: flipped halfway through a drag, it must not change
         /// what the drag has been doing.
-        stretch: bool,
+        stretch: ClipStretch,
     },
-    /// The left grip of the audio clips in the selection.
+    /// The left grip of the clips in the selection — audio and parts.
     TrimmingStart {
         applied_tick: Tick,
+        /// The Stretch switch at the press: on its first step a plain take
+        /// is given this mode, as the right edge gives it.
+        stretch: ClipStretch,
         /// Where the grabbed clip started: what lands on the grid.
         anchor: Tick,
         /// The furthest left the fronts may go: the song's start under the
@@ -2046,6 +2086,8 @@ enum Gesture {
     Fading {
         clip: ClipId,
         end: FadeEnd,
+        /// The other audio clips selected with it, which take the same fade.
+        others: Vec<ClipId>,
         applied: Option<f32>,
         /// How far right of the fade's end the press landed, in points —
         /// so the drag is **relative**: the end moves by the distance the
@@ -2058,6 +2100,7 @@ enum Gesture {
     Bending {
         clip: ClipId,
         end: FadeEnd,
+        others: Vec<ClipId>,
         applied: Option<f32>,
         /// How far below the node's centre the press landed, for the
         /// reason `Fading::grab` gives.
@@ -2145,9 +2188,9 @@ pub struct Timeline {
     /// in (`set_meter`): a bar as long as the signature it is in.
     meter: MeterView,
     tool: TimelineTool,
-    /// The Stretch switch — see [`TimelineControl::Stretch`]. Off until it
-    /// is pressed.
-    stretch: bool,
+    /// The Stretch switch — see [`TimelineControl::Stretch`]: what an edge
+    /// drag gives a take that does not stretch yet. Off until it is pressed.
+    stretch: ClipStretch,
     selection: Vec<ClipId>,
     gesture: Gesture,
     /// What is held down. The window pushes these in rather than the canvas
@@ -2232,7 +2275,7 @@ impl Timeline {
             view,
             meter: MeterView::default(),
             tool: TimelineTool::default(),
-            stretch: false,
+            stretch: ClipStretch::Off,
             selection: Vec::new(),
             gesture: Gesture::None,
             modifiers: Modifiers::default(),
@@ -2254,6 +2297,27 @@ impl Timeline {
     /// The clip a Shift+press on empty grid would copy, if any.
     pub fn stamp_source(&self) -> Option<ClipId> {
         self.stamp
+    }
+
+    /// The audio clips a fade on `id` carries to: the rest of the
+    /// selection when `id` is in it — so a fade on one of several selected
+    /// takes fades them all (board report #57) — and none otherwise, when
+    /// `id` becomes the selection on its own.
+    fn fade_partners(&mut self, id: ClipId, clips: &[ClipInfo]) -> Vec<ClipId> {
+        if !self.selection.contains(&id) {
+            self.selection = vec![id];
+            return Vec::new();
+        }
+        self.selection
+            .iter()
+            .copied()
+            .filter(|other| *other != id)
+            .filter(|other| {
+                clips
+                    .iter()
+                    .any(|c| c.id == *other && c.kind == crate::document::ClipKind::Audio)
+            })
+            .collect()
     }
 
     pub fn selection(&self) -> &[ClipId] {
@@ -2504,7 +2568,7 @@ impl Timeline {
             // A fade handle or node: the fade is what moves, and nothing
             // else — the clip is chosen, not picked up and not opened.
             TimelineHit::Clip(id, ClipPart::FadeHandle(end)) => {
-                self.selection = vec![id];
+                let others = self.fade_partners(id, clips);
                 self.stamp = Some(id);
                 self.clear_point_selection();
                 // Relative to the fade's end when there is one — the handle
@@ -2533,13 +2597,14 @@ impl Timeline {
                 self.gesture = Gesture::Fading {
                     clip: id,
                     end,
+                    others,
                     applied,
                     grab,
                 };
                 Vec::new()
             }
             TimelineHit::Clip(id, ClipPart::FadeNode(end)) => {
-                self.selection = vec![id];
+                let others = self.fade_partners(id, clips);
                 self.stamp = Some(id);
                 self.clear_point_selection();
                 // Relative to the node's centre, and starting from the bend
@@ -2561,6 +2626,7 @@ impl Timeline {
                 self.gesture = Gesture::Bending {
                     clip: id,
                     end,
+                    others,
                     applied,
                     grab,
                 };
@@ -2628,15 +2694,14 @@ impl Timeline {
                 let grabbed_end = grabbed.map_or(self.origin.0, |c| c.start + c.length);
                 self.gesture = match part {
                     ClipPart::LeftEdge => {
-                        let audio = self
-                            .selected(clips)
-                            .filter(|clip| clip.kind == ClipKind::Audio);
+                        let fronts = self.selected(clips).filter(|clip| has_front_grip(clip));
                         let (earliest, shortest) =
-                            audio.fold((Tick::MAX, Tick::MAX), |(earliest, shortest), clip| {
+                            fronts.fold((Tick::MAX, Tick::MAX), |(earliest, shortest), clip| {
                                 (earliest.min(clip.start), shortest.min(clip.length))
                             });
                         Gesture::TrimmingStart {
                             applied_tick: 0,
+                            stretch: self.stretch,
                             anchor: grabbed_start,
                             earliest: if earliest == Tick::MAX { 0 } else { earliest },
                             shortest: if shortest == Tick::MAX { 1 } else { shortest },
@@ -2679,7 +2744,7 @@ impl Timeline {
                             .collect(),
                         Gesture::TrimmingStart { .. } => self
                             .selected(clips)
-                            .filter(|clip| clip.kind == ClipKind::Audio)
+                            .filter(|clip| has_front_grip(clip))
                             .map(|clip| clip.start)
                             .collect(),
                         _ => Vec::new(),
@@ -2925,6 +2990,7 @@ impl Timeline {
             Gesture::Fading {
                 clip: id,
                 end,
+                others,
                 applied,
                 grab,
             } => {
@@ -2953,14 +3019,31 @@ impl Timeline {
                 self.gesture = Gesture::Fading {
                     clip: id,
                     end,
+                    others: others.clone(),
                     applied: Some(fraction),
                     grab,
                 };
-                vec![ArrangeEdit::SetFade {
-                    clip: id,
-                    end,
-                    fraction,
-                }]
+                if others.is_empty() {
+                    return vec![ArrangeEdit::SetFade {
+                        clip: id,
+                        end,
+                        fraction,
+                    }];
+                }
+                // The same fade **in time** on every other selected clip:
+                // as many points of its block as the dragged one's took.
+                let length = fraction * file_px;
+                let mut fades = vec![(id, fraction)];
+                for other in &others {
+                    let Some(clip) = clips.iter().find(|c| c.id == *other) else {
+                        continue;
+                    };
+                    let (px, _) = content_span(clip_rect(&self.view, grid, clip), clip);
+                    if px > 0.0 {
+                        fades.push((*other, (length / px).clamp(0.0, 1.0)));
+                    }
+                }
+                vec![ArrangeEdit::SetFades { end, fades }]
             }
 
             // The node's height is the gain wanted at the fade's midpoint,
@@ -2969,6 +3052,7 @@ impl Timeline {
             Gesture::Bending {
                 clip: id,
                 end,
+                others,
                 applied,
                 grab,
             } => {
@@ -2989,12 +3073,22 @@ impl Timeline {
                 self.gesture = Gesture::Bending {
                     clip: id,
                     end,
+                    others: others.clone(),
                     applied: Some(tension),
                     grab,
                 };
-                vec![ArrangeEdit::SetFadeTension {
-                    clip: id,
+                if others.is_empty() {
+                    return vec![ArrangeEdit::SetFadeTension {
+                        clip: id,
+                        end,
+                        tension,
+                    }];
+                }
+                let mut all = vec![id];
+                all.extend(others);
+                vec![ArrangeEdit::SetFadeTensions {
                     end,
+                    clips: all,
                     tension,
                 }]
             }
@@ -3095,13 +3189,14 @@ impl Timeline {
 
             Gesture::TrimmingStart {
                 applied_tick,
+                stretch,
                 anchor,
                 earliest,
                 shortest,
             } => {
                 let ids: Vec<ClipId> = self
                     .selected(clips)
-                    .filter(|clip| clip.kind == ClipKind::Audio)
+                    .filter(|clip| has_front_grip(clip))
                     .map(|clip| clip.id)
                     .collect();
                 if ids.is_empty() {
@@ -3117,16 +3212,38 @@ impl Timeline {
                 if delta == 0 {
                     return Vec::new();
                 }
+                let first = applied_tick == 0;
                 self.gesture = Gesture::TrimmingStart {
                     applied_tick: wanted,
+                    stretch,
                     anchor,
                     earliest,
                     shortest,
                 };
-                vec![ArrangeEdit::TrimStart {
+                let mut edits = Vec::new();
+                // The right edge's rule, mirrored: with the switch on, the
+                // first step gives a take that does not stretch yet the
+                // switch's mode, and a take that already stretches keeps its
+                // own (Ty, 2026-12-04: *"it doesn't matter what stretch
+                // setting it currently has … it always forces resample"*).
+                if first && stretch.follows_block() {
+                    let plain: Vec<ClipId> = self
+                        .selected(clips)
+                        .filter(|clip| clip.kind == ClipKind::Audio && !clip.audio.stretched)
+                        .map(|clip| clip.id)
+                        .collect();
+                    if !plain.is_empty() {
+                        edits.push(ArrangeEdit::SetStretch {
+                            ids: plain,
+                            stretch,
+                        });
+                    }
+                }
+                edits.push(ArrangeEdit::TrimStart {
                     ids,
                     tick_delta: delta,
-                }]
+                });
+                edits
             }
 
             Gesture::Resizing {
@@ -3212,17 +3329,16 @@ impl Timeline {
                 // A trim must never be lossy. Turning stretching off is a
                 // deliberate act with a switch for it, and doing it
                 // deliberately still freezes; a drag only ever turns it on.
-                if first && stretch {
+                if first && stretch.follows_block() {
                     let ids: Vec<ClipId> = self
                         .selected(clips)
                         .filter(|clip| clip.kind == ClipKind::Audio && !clip.audio.stretched)
                         .map(|clip| clip.id)
                         .collect();
                     if !ids.is_empty() {
-                        edits.push(ArrangeEdit::SetStretch {
-                            ids,
-                            stretch: ClipStretch::Resample,
-                        });
+                        // The switch's mode — Stretch keeps the pitch,
+                        // Resample moves it — never Resample regardless.
+                        edits.push(ArrangeEdit::SetStretch { ids, stretch });
                     }
                 }
                 // The loops are set once, on the first step of the drag, in
@@ -3452,11 +3568,27 @@ impl Timeline {
     /// Whether an edge drag on an audio clip fits the file to the block —
     /// see [`TimelineControl::Stretch`].
     pub fn stretch(&self) -> bool {
+        self.stretch.follows_block()
+    }
+
+    /// On means [`ClipStretch::Stretch`], which keeps the pitch: what
+    /// "stretch" means to somebody who did not ask for the other.
+    pub fn set_stretch(&mut self, stretch: bool) {
+        self.stretch = if stretch {
+            ClipStretch::Stretch
+        } else {
+            ClipStretch::Off
+        };
+    }
+
+    /// Which of the three the switch says: trim, stretch keeping the pitch,
+    /// or resample.
+    pub fn stretch_mode(&self) -> ClipStretch {
         self.stretch
     }
 
-    pub fn set_stretch(&mut self, stretch: bool) {
-        self.stretch = stretch;
+    pub fn set_stretch_mode(&mut self, mode: ClipStretch) {
+        self.stretch = mode;
     }
 
     /// Flips the switch, and says what that means for the clips selected now.
@@ -3472,8 +3604,17 @@ impl Timeline {
     /// is settled when the block is actually dragged, and a clip switched to
     /// stretching without being dragged would change length for no gesture.
     pub fn toggle_stretch(&mut self, clips: &[ClipInfo]) -> Vec<ArrangeEdit> {
-        self.stretch = !self.stretch;
-        if self.stretch {
+        // Off, Stretch, Resample, and round (Ty, 2026-12-04: *"making a
+        // stretch and resample mode"*). Only the step to Off touches clips.
+        self.stretch = match self.stretch {
+            ClipStretch::Off => ClipStretch::Stretch,
+            ClipStretch::Stretch => ClipStretch::Resample,
+            // The chip is what an edge drag does, and a take that ignores
+            // the tempo is trimmed by one as an `Off` one is: it is a mode
+            // of the clip (its panel's Stretch row), not of the drag.
+            ClipStretch::Resample | ClipStretch::IgnoreTempo => ClipStretch::Off,
+        };
+        if self.stretch != ClipStretch::Off {
             return Vec::new();
         }
         let ids: Vec<ClipId> = self
@@ -4339,6 +4480,42 @@ pub fn meter_flags(
         .collect()
 }
 
+/// Where each key change's flag sits on the arrangement's ruler, by its bar
+/// (board report #59): where a signature flag would be, and on a bar that
+/// has one of those too, just right of it — the two never cover each other.
+pub fn key_flags(
+    view: &TimelineView,
+    grid: Rect,
+    ruler: Rect,
+    meter: &fontelle_types::Meter,
+    changes: &[fontelle_types::KeyChange],
+) -> Vec<(u32, Rect)> {
+    let ticks = timeline_visible_ticks(view, grid);
+    let signatures = meter_flags(view, grid, ruler, meter);
+    changes
+        .iter()
+        .filter_map(|change| {
+            let tick = meter.tick_of_bar(change.bar);
+            if tick < ticks.start - PPQN * 8 || tick > ticks.end {
+                return None;
+            }
+            let x = timeline_tick_to_x(view, grid, tick);
+            let left = signatures
+                .iter()
+                .find(|(bar, _)| *bar == change.bar)
+                .map_or(x + 24.0, |(_, flag)| flag.right() + 4.0);
+            let chars = change.label().chars().count() as f32;
+            let flag = Rect::new(
+                left,
+                ruler.y + 2.0,
+                (chars * 7.0 + 12.0).max(34.0),
+                (ruler.height - 4.0).max(0.0),
+            );
+            (flag.right() > grid.x).then_some((change.bar, flag))
+        })
+        .collect()
+}
+
 /// A signature change's pin on the ruler: where the change really is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeterPin {
@@ -4378,6 +4555,34 @@ pub fn meter_pins(
             let reach = flag.x + flag.height / 2.0 - x.floor();
             let leader =
                 Rect::new(x.floor(), ruler.y + 1.0, reach.max(0.0), 1.0).intersection(&ruler);
+            Some((bar, MeterPin { head, stem, leader }))
+        })
+        .collect()
+}
+
+/// A key change's pin on its bar line, joined to its flag — the same shape
+/// as a signature change's ([`meter_pins`]).
+pub fn key_pins(
+    view: &TimelineView,
+    grid: Rect,
+    ruler: Rect,
+    meter: &fontelle_types::Meter,
+    changes: &[fontelle_types::KeyChange],
+) -> Vec<(u32, MeterPin)> {
+    key_flags(view, grid, ruler, meter, changes)
+        .into_iter()
+        .filter_map(|(bar, flag)| {
+            let x = timeline_tick_to_x(view, grid, meter.tick_of_bar(bar));
+            if x < grid.x || x > grid.right() {
+                return None;
+            }
+            let head = Rect::new(x - 4.0, ruler.y, 8.0, 6.0).intersection(&ruler);
+            let stem = Rect::new(x.floor(), ruler.y, 1.0, ruler.height).intersection(&ruler);
+            // Along the bottom, so it does not run into a signature
+            // change's leader along the top on a bar with both.
+            let reach = flag.x + flag.height / 2.0 - x.floor();
+            let leader = Rect::new(x.floor(), ruler.bottom() - 2.0, reach.max(0.0), 1.0)
+                .intersection(&ruler);
             Some((bar, MeterPin { head, stem, leader }))
         })
         .collect()

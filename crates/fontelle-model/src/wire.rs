@@ -247,6 +247,9 @@ edits!(
     SetNoteMuted,
     // After 0.31.0-beta.1: a plugin's own window, shared (collab-plan G1).
     SetPluginState,
+    // Board report #59 (2026-12-04): where the key changes.
+    SetKeyChange,
+    MoveKeyChange,
 );
 
 /// What an edit changes in the running studio, and so what the studio has to
@@ -310,6 +313,8 @@ impl Edit {
             | Edit::SetKey(_)
             | Edit::SetMeterChange(_)
             | Edit::MoveMeterChange(_)
+            | Edit::SetKeyChange(_)
+            | Edit::MoveKeyChange(_)
             | Edit::AddClip(_)
             | Edit::RemoveClip(_)
             | Edit::RestoreClip(_)

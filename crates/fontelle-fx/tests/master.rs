@@ -312,12 +312,12 @@ fn the_reading_says_how_loud_it_comes_out_and_what_the_leveler_did() {
     }
     let reading = master.reading();
     // The meter agrees with an independent one over the last seconds.
-    let tail = l.len() - (2.0 * SR) as usize;
+    let tail = l.len() - (3.0 * SR) as usize;
     let measured = lufs(&l[tail..], &r[tail..]);
     assert!(
-        (reading.loudness_lufs - measured).abs() < 1.5,
+        (reading.short_term_lufs - measured).abs() < 1.0,
         "reads {} where it measures {measured}",
-        reading.loudness_lufs
+        reading.short_term_lufs
     );
     // A quiet mix is brought up, and says so.
     assert!(reading.level_db > 6.0, "{}", reading.level_db);
@@ -336,7 +336,16 @@ fn a_silent_master_reads_as_silence_and_the_ceiling_reading_is_taken() {
         master.process(&mut channels, &config);
     }
     let reading = master.reading();
-    assert!(reading.loudness_lufs <= -60.0, "{}", reading.loudness_lufs);
+    assert!(
+        reading.short_term_lufs <= -60.0,
+        "{}",
+        reading.short_term_lufs
+    );
+    assert!(
+        reading.momentary_lufs <= -60.0,
+        "{}",
+        reading.momentary_lufs
+    );
     assert_eq!(reading.level_db, 0.0, "nothing to level");
     assert_eq!(reading.reduction_db, 0.0);
 
@@ -354,4 +363,292 @@ fn a_silent_master_reads_as_silence_and_the_ceiling_reading_is_taken() {
     }
     assert!(master.reading().reduction_db > 3.0);
     assert_eq!(master.reading().reduction_db, 0.0, "read once, then reset");
+}
+
+// ---- The leveler as a mastering engineer would set it (Ty, 2026-11-13:
+// *"the master shouldnt be raising quiet intros and stuff it needs to work
+// how people would expect and want it to like raise the average of the song
+// until the average loudness is right"*).
+
+/// A song with sections: a quiet intro, then the body at full tilt.
+fn a_song(intro_s: f32, intro: f32, body_s: f32, body: f32) -> Vec<f32> {
+    let mut song = a_mix(intro_s, intro);
+    song.extend(a_mix(body_s, body));
+    song
+}
+
+/// BS.1770-4's integrated loudness, gated, written out here rather than
+/// borrowed: 400 ms blocks on a 100 ms hop, the absolute gate at -70 LUFS
+/// and the relative one 10 LU under what passes it.
+fn integrated(l: &[f32], r: &[f32]) -> f32 {
+    let (kl, kr) = (k_weighted(l), k_weighted(r));
+    let hop = (0.1 * SR) as usize;
+    let block = 4 * hop;
+    let mut powers = Vec::new();
+    let mut start = 0;
+    while start + block <= kl.len() {
+        let p = |k: &[f32]| {
+            k[start..start + block]
+                .iter()
+                .map(|v| f64::from(*v) * f64::from(*v))
+                .sum::<f64>()
+                / block as f64
+        };
+        powers.push(p(&kl) + p(&kr));
+        start += hop;
+    }
+    let loud = |p: f64| -0.691 + 10.0 * p.max(1e-20).log10();
+    let mean = |ps: &[f64]| ps.iter().sum::<f64>() / ps.len().max(1) as f64;
+    let absolute: Vec<f64> = powers
+        .iter()
+        .copied()
+        .filter(|p| loud(*p) > -70.0)
+        .collect();
+    let gate = loud(mean(&absolute)) - 10.0;
+    let relative: Vec<f64> = absolute
+        .iter()
+        .copied()
+        .filter(|p| loud(*p) > gate)
+        .collect();
+    loud(mean(&relative)) as f32
+}
+
+/// Runs a master over a stereo pair in blocks of 256, keeping it, so a test
+/// can ask it what it heard.
+fn run(master: &mut Master, config: &MasterConfig, l: &mut [f32], r: &mut [f32]) {
+    for start in (0..l.len()).step_by(256) {
+        let end = (start + 256).min(l.len());
+        let mut channels: Vec<&mut [f32]> = vec![&mut l[start..end], &mut r[start..end]];
+        master.process(&mut channels, config);
+    }
+}
+
+/// What a master makes of a whole song: played through once to measure.
+fn measured(config: &MasterConfig, song: &[f32]) -> fontelle_types::MasterSong {
+    let mut master = Master::new();
+    master.prepare(SR, config);
+    let (mut l, mut r) = (song.to_vec(), song.to_vec());
+    run(&mut master, config, &mut l, &mut r);
+    master
+        .song_measure()
+        .expect("a whole song is enough to measure")
+}
+
+#[test]
+fn the_song_is_measured_the_way_a_streaming_service_measures_it() {
+    let song = a_song(10.0, 0.02, 20.0, 0.25);
+    let song_lufs = measured(&MasterConfig::new(), &song).lufs;
+    // What goes into the leveler: the song after clean-up, tone and glue —
+    // close enough to the input here that the input's own measure stands.
+    let expected = integrated(&song, &song);
+    assert!(
+        (song_lufs - expected).abs() < 1.0,
+        "measured {song_lufs}, a BS.1770 meter says {expected}"
+    );
+}
+
+#[test]
+fn a_quiet_intro_stays_quiet_and_the_songs_average_lands_on_target() {
+    let song = a_song(15.0, 0.02, 25.0, 0.3);
+    let split = (15.0 * SR) as usize;
+    let input_gap = lufs(
+        &song[(SR as usize)..split - SR as usize],
+        &song[(SR as usize)..split - SR as usize],
+    ) - lufs(&song[split + SR as usize..], &song[split + SR as usize..]);
+
+    let config = MasterConfig {
+        song: Some(measured(&MasterConfig::new(), &song)),
+        ..MasterConfig::new()
+    };
+    let (l, r) = through(&config, &song, &song);
+    let intro = lufs(
+        &l[(SR as usize)..split - SR as usize],
+        &r[(SR as usize)..split - SR as usize],
+    );
+    let body = lufs(&l[split + SR as usize..], &r[split + SR as usize..]);
+    assert!(
+        ((intro - body) - input_gap).abs() < 1.5,
+        "the intro sat {input_gap:.1} dB under the body and now sits {:.1} under it",
+        intro - body
+    );
+    let average = integrated(&l, &r);
+    assert!(
+        (average - config.target_lufs).abs() < 1.0,
+        "the song's average came out at {average}, aimed at {}",
+        config.target_lufs
+    );
+}
+
+#[test]
+fn a_measured_song_gets_one_steady_gain_from_its_first_sample() {
+    let song = a_song(8.0, 0.02, 12.0, 0.3);
+    let measure = measured(&MasterConfig::new(), &song);
+    let config = MasterConfig {
+        song: Some(measure),
+        ..MasterConfig::new()
+    };
+    let mut master = Master::new();
+    master.prepare(SR, &config);
+    let (mut l, mut r) = (song.clone(), song.clone());
+    let (mut low, mut high) = (f32::MAX, f32::MIN);
+    for start in (0..l.len()).step_by(256) {
+        let end = (start + 256).min(l.len());
+        let mut channels: Vec<&mut [f32]> = vec![&mut l[start..end], &mut r[start..end]];
+        master.process(&mut channels, &config);
+        let level = master.reading().level_db;
+        low = low.min(level);
+        high = high.max(level);
+    }
+    let wanted = config.target_lufs - measure.lufs;
+    assert!(
+        (low - wanted).abs() < 3.5 && (high - low) < 0.5,
+        "a ride from {low:.1} to {high:.1} dB where one gain of about {wanted:.1} was wanted"
+    );
+}
+
+#[test]
+fn live_it_waits_to_have_heard_enough_before_it_moves() {
+    let mix = a_mix(2.0, 0.03);
+    let config = MasterConfig::new();
+    let mut master = Master::new();
+    master.prepare(SR, &config);
+    let (mut l, mut r) = (mix.clone(), mix);
+    run(&mut master, &config, &mut l, &mut r);
+    assert_eq!(
+        master.reading().level_db,
+        0.0,
+        "two seconds is a guess about a song, not a measure of it"
+    );
+    assert!(master.song_measure().is_none());
+}
+
+#[test]
+fn stopping_does_not_forget_what_it_has_heard() {
+    let mix = a_mix(14.0, 0.05);
+    let config = MasterConfig::new();
+    let mut master = Master::new();
+    master.prepare(SR, &config);
+    let (mut l, mut r) = (mix.clone(), mix.clone());
+    run(&mut master, &config, &mut l, &mut r);
+    let before = master.reading().level_db;
+    assert!(before > 6.0, "{before}");
+
+    // A transport stop resets every effect; play again from anywhere.
+    master.reset();
+    let (mut l, mut r) = (mix[..2_560].to_vec(), mix[..2_560].to_vec());
+    run(&mut master, &config, &mut l, &mut r);
+    let after = master.reading().level_db;
+    assert!(
+        (after - before).abs() < 1.0,
+        "{before:.1} dB before the stop, {after:.1} dB after it"
+    );
+}
+
+#[test]
+fn a_rebuilt_master_sharing_the_meter_remembers_the_song() {
+    let meter = std::sync::Arc::new(fontelle_fx::SongMeter::new());
+    let mix = a_mix(10.0, 0.05);
+    let config = MasterConfig::new();
+    let mut first = Master::new();
+    first.share_song_meter(std::sync::Arc::clone(&meter));
+    first.prepare(SR, &config);
+    let (mut l, mut r) = (mix.clone(), mix);
+    run(&mut first, &config, &mut l, &mut r);
+    let heard = first.song_measure().expect("ten seconds is enough");
+
+    // The graph is rebuilt: a new Master, the same meter.
+    let mut second = Master::new();
+    second.share_song_meter(meter);
+    second.prepare(SR, &config);
+    let again = second.song_measure().expect("it remembers");
+    assert!(
+        (again.lufs - heard.lufs).abs() < 0.01,
+        "{heard:?} / {again:?}"
+    );
+}
+
+#[test]
+fn a_held_song_beats_the_config_and_what_it_heard() {
+    // Export's second pass: the first pass's measure, held.
+    let song = a_song(8.0, 0.02, 12.0, 0.3);
+    let measure = measured(&MasterConfig::new(), &song);
+    let config = MasterConfig::new();
+    let mut master = Master::new();
+    master.prepare(SR, &config);
+    master.hold_song(Some(measure));
+    let (mut l, mut r) = (song[..2_560].to_vec(), song[..2_560].to_vec());
+    run(&mut master, &config, &mut l, &mut r);
+    let wanted = config.target_lufs - measure.lufs;
+    assert!(
+        (master.reading().level_db - wanted).abs() < 3.5,
+        "{} where {wanted} was wanted",
+        master.reading().level_db
+    );
+}
+
+#[test]
+fn the_reading_has_momentary_short_term_integrated_peak_and_correlation() {
+    let mix = a_mix(12.0, 0.2);
+    let config = MasterConfig {
+        auto_level: false,
+        ..MasterConfig::new()
+    };
+    let mut master = Master::new();
+    master.prepare(SR, &config);
+    let (mut l, mut r) = (mix.clone(), mix.clone());
+    run(&mut master, &config, &mut l, &mut r);
+    let reading = master.reading();
+    let tail = l.len() - (3.0 * SR) as usize;
+    let measured = lufs(&l[tail..], &r[tail..]);
+    for (name, value) in [
+        ("momentary", reading.momentary_lufs),
+        ("short-term", reading.short_term_lufs),
+        ("integrated", reading.integrated_lufs),
+    ] {
+        assert!(
+            (value - measured).abs() < 1.0,
+            "{name} reads {value}, a meter says {measured}"
+        );
+    }
+    let peak_db = db(peak(&l).max(peak(&r)));
+    assert!(
+        (reading.peak_db - peak_db).abs() < 0.5,
+        "peak {} vs {peak_db}",
+        reading.peak_db
+    );
+    assert!(
+        reading.correlation > 0.95,
+        "the same both sides: {}",
+        reading.correlation
+    );
+    assert!(
+        master.reading().peak_db < -60.0,
+        "the peak is taken by a read"
+    );
+
+    // Out of phase reads as such.
+    let flipped: Vec<f32> = mix.iter().map(|v| -v).collect();
+    let (mut l, mut r) = (mix, flipped);
+    run(&mut master, &config, &mut l, &mut r);
+    assert!(master.reading().correlation < -0.9);
+}
+
+#[test]
+fn a_master_measuring_the_song_holds_its_gain_at_unity() {
+    // An export's first pass: what goes in is measured as it is, with no
+    // gain moving under the measure.
+    let mix = a_mix(10.0, 0.03);
+    let config = MasterConfig::new();
+    let mut master = Master::new();
+    master.prepare(SR, &config);
+    master.set_measuring(true);
+    let (mut l, mut r) = (mix.clone(), mix.clone());
+    run(&mut master, &config, &mut l, &mut r);
+    assert_eq!(master.reading().level_db, 0.0);
+    assert!(master.song_measure().is_some(), "and it measured");
+
+    master.set_measuring(false);
+    let (mut l, mut r) = (mix[..9_600].to_vec(), mix[..9_600].to_vec());
+    run(&mut master, &config, &mut l, &mut r);
+    assert!(master.reading().level_db > 3.0, "leveling again after");
 }

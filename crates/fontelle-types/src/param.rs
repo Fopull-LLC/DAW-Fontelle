@@ -225,6 +225,15 @@ pub enum ParamTarget {
         channel: crate::ChannelId,
         param: String,
     },
+    /// `clip:<clip>/gain` — an audio clip's own level (board report #54).
+    /// Compiled onto the clip's placement rather than to a node: the clip is
+    /// what plays it. Normalised as the clip's Gain knob is, from
+    /// [`MIN_CLIP_GAIN_DB`](crate::MIN_CLIP_GAIN_DB) to
+    /// [`MAX_CLIP_GAIN_DB`](crate::MAX_CLIP_GAIN_DB).
+    ClipGain(crate::ClipId),
+    /// `clip:<clip>/pan` — and its place in the stereo field, 0 left, 1
+    /// right.
+    ClipPan(crate::ClipId),
     /// `mixer:<track>/insert[<slot>]/param/<param>`
     Insert {
         track: crate::MixerTrackId,
@@ -246,6 +255,8 @@ impl ParamTarget {
             Self::ChannelPatch { channel, param } => {
                 format!("channel:{}/{param}", channel.data().as_ffi())
             }
+            Self::ClipGain(clip) => format!("clip:{}/gain", clip.data().as_ffi()),
+            Self::ClipPan(clip) => format!("clip:{}/pan", clip.data().as_ffi()),
             Self::Insert { track, slot, param } => format!(
                 "mixer:{}/insert[{slot}]/param/{param}",
                 track.data().as_ffi()
@@ -285,6 +296,15 @@ impl ParamTarget {
                 _ => None,
             };
         }
+        if let Some(rest) = text.strip_prefix("clip:") {
+            let (id, field) = rest.split_once('/')?;
+            let clip = crate::ClipId::from(slotmap::KeyData::from_ffi(id.parse().ok()?));
+            return match field {
+                "gain" => Some(Self::ClipGain(clip)),
+                "pan" => Some(Self::ClipPan(clip)),
+                _ => None,
+            };
+        }
         let rest = text.strip_prefix("mixer:")?;
         let (id, rest) = rest.split_once('/')?;
         let track = crate::MixerTrackId::from(slotmap::KeyData::from_ffi(id.parse().ok()?));
@@ -315,7 +335,9 @@ impl ParamTarget {
             Self::Tempo
             | Self::ChannelGain(_)
             | Self::ChannelPan(_)
-            | Self::ChannelPatch { .. } => None,
+            | Self::ChannelPatch { .. }
+            | Self::ClipGain(_)
+            | Self::ClipPan(_) => None,
             Self::TrackGain(track) | Self::TrackPan(track) => Some(*track),
             Self::Insert { track, .. } => Some(*track),
         }

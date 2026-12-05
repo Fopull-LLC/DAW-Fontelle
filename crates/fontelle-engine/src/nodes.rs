@@ -1368,6 +1368,10 @@ impl EffectNode {
 
     /// A Master's window's end of what it is doing (`crate::MasterTap`).
     pub fn with_master_tap(mut self, tap: std::sync::Arc<crate::MasterTap>) -> Self {
+        // The song as heard is the tap's, so a rebuilt node remembers it.
+        if let EffectState::Master(master) = &mut self.state {
+            master.share_song_meter(tap.song_meter());
+        }
         self.master_tap = Some(tap);
         self
     }
@@ -1761,6 +1765,10 @@ impl AudioNode for EffectNode {
                 );
             }
         } else {
+            if let (Some(tap), EffectState::Master(master)) = (&self.master_tap, &mut self.state) {
+                master.hold_song(tap.held_song());
+                master.set_measuring(tap.measuring());
+            }
             self.state
                 .process(ctx.outputs, key, notes, &self.config, ctx.transport.bpm);
             if let (Some(tap), EffectState::Master(master)) = (&self.master_tap, &mut self.state) {
@@ -2338,6 +2346,7 @@ impl GrainMemo {
         clip: &fontelle_types::AudioClipData,
         index: i64,
         hop: f64,
+        heard: f64,
     ) -> (f64, f64) {
         if index == self.index {
             return (self.delta, self.previous);
@@ -2355,7 +2364,7 @@ impl GrainMemo {
         let delta = if index <= 0 {
             0.0
         } else {
-            align_grain(buffer, clip, index, hop, previous)
+            align_grain(buffer, clip, index, hop, previous, heard)
         };
         *self = Self {
             index,
@@ -2363,6 +2372,26 @@ impl GrainMemo {
             previous,
         };
         (delta, previous)
+    }
+}
+
+/// Where grain `index`'s read is pinned to the file: the middle of its two
+/// hops, where its window is fullest. A grain reads at the heard rate either
+/// side of that point, so where time and what is heard move at different
+/// rates — a take slowed with the song at its own pitch — the content in it
+/// is never more than a hop's worth of that difference from where it
+/// belongs, and it is exactly there where the grain is loudest. Pinned at
+/// its front, a grain anchored before a click reached it early by up to two
+/// hops' worth, and a click track slowed from 120 to 90 flammed 14 ms ahead
+/// of the beat (Ty, 2026-12-04: *"make sure everything lines up right"*).
+///
+/// The first grain stays pinned at the clip's front: nothing is before it,
+/// and a read pinned further in would skip the clip's opening.
+fn grain_centre(index: i64, hop: f64) -> f64 {
+    if index <= 0 {
+        0.0
+    } else {
+        (index as f64 + 1.0) * hop
     }
 }
 
@@ -2389,19 +2418,21 @@ fn align_grain(
     index: i64,
     hop: f64,
     previous: f64,
+    heard: f64,
 ) -> f64 {
-    let anchor = index as f64 * hop;
-    let before = anchor - hop;
+    let anchor = grain_centre(index, hop);
+    let before = grain_centre(index - 1, hop);
     let channel = 0;
     // The frames the previous grain plays across the overlap, and where the
     // new grain's nominal read of the same frames is.
     let mut want = [0.0f32; GRAIN_ALIGN_POINTS];
     let mut at = [0.0f64; GRAIN_ALIGN_POINTS];
     for (i, (w, a)) in want.iter_mut().zip(at.iter_mut()).enumerate() {
-        let position = anchor + i as f64 * GRAIN_ALIGN_STRIDE;
-        let older = clip.source_at_offset(clip.grain_offset(position, before) + previous);
+        let position = index as f64 * hop + i as f64 * GRAIN_ALIGN_STRIDE;
+        let older =
+            clip.source_at_offset(clip.grain_offset_heard(position, before, heard) + previous);
         *w = buffer.at(older, channel);
-        *a = clip.grain_offset(position, anchor);
+        *a = clip.grain_offset_heard(position, anchor, heard);
     }
     let score = |delta: f64| -> f32 {
         let (mut dot, mut energy) = (0.0f32, 0.0f32);
@@ -2558,6 +2589,10 @@ impl AudioNode for AudioClipNode {
                 placement.frames()
             };
             let ratio = clip.read_ratio(buffer.sample_rate, device_rate, span);
+            // A `Stretch` clip's time fills the block and its grains read at
+            // the file's own rate, so its pitch is the file's (board report
+            // #60). One for every other mode.
+            let heard = clip.heard_scale(buffer.sample_rate, device_rate, ratio);
             let gain = clip.gain();
             let (left_gain, right_gain) = clip_pan(clip.pan);
             // Whether what is heard moves at a different rate from time —
@@ -2565,7 +2600,20 @@ impl AudioNode for AudioClipNode {
             // pitch following. Then the file is read in grains; otherwise it
             // is a plain read, sample for sample. See
             // `AudioClipData::grain_offset` for the arithmetic.
-            let shifted = clip.shifts_pitch();
+            // The clip's time map (board report #60, and Ty, 2026-12-04:
+            // *"change the tempo and make sure everything lines up"*): the
+            // file is gone through by the clip's ticks, faster or slower than
+            // the even rate in each stretch of tempo. Unless the clip is
+            // resampled — whose pitch is its speed — its grains slow or
+            // quicken by the same amount, so what is heard keeps its pitch.
+            // And a loop's beat clock (`AudioPlacement::beats`): under a
+            // tempo moving inside the block, each pass is a bar long however
+            // long the bar is, and the pass is gone through at the clock's
+            // rate.
+            let warped = !placement.warp.is_empty() || !placement.beats.is_empty();
+            let keeps_pitch = clip.stretch != fontelle_types::ClipStretch::Resample;
+            let shifted =
+                clip.shifts_pitch() || (heard - 1.0).abs() > 1e-6 || (warped && keeps_pitch);
             let hop = clip.grain_hop();
             let memo = if shifted {
                 let index = grain_slot(grains, placement.clip, grains_claimed);
@@ -2598,10 +2646,25 @@ impl AudioNode for AudioClipNode {
                 channel[..frames].fill(0.0);
             }
             for frame in 0..frames {
-                let Some(position) = placement.position(start + frame as i64) else {
-                    continue;
+                let at = start + frame as i64;
+                let (clip_frame, heard) = if warped {
+                    let Some(position) = placement.position_at(at) else {
+                        continue;
+                    };
+                    let clock = placement.beat_speed((at - placement.range.start) as f64);
+                    let speed = (clock * placement.warp_speed_at(position)).max(1e-6);
+                    (
+                        placement.reference_at(position) * ratio,
+                        if keeps_pitch { heard / speed } else { heard },
+                    )
+                } else {
+                    let Some(position) = placement.position(at) else {
+                        continue;
+                    };
+                    (position as f64 * ratio, heard)
                 };
-                let clip_frame = position as f64 * ratio;
+                // A lane on the clip's gain stands in for its knob (#54).
+                let gain = placement.gain_at(start + frame as i64).unwrap_or(gain);
                 // The clip's own fades, in its frames, and the placement's
                 // crossfade, in the song's — both, because they are two
                 // different facts: one goes with the clip wherever it is
@@ -2629,8 +2692,10 @@ impl AudioNode for AudioClipNode {
                 // Slid to agree with each other — see `GrainMemo`. A clip
                 // without a slot plays unaligned rather than not at all.
                 let (delta, previous) = match memo {
-                    Some(slot) => grains[slot].1.deltas(buffer, clip, newest as i64, hop),
-                    None => unaligned.deltas(buffer, clip, -1, hop),
+                    Some(slot) => grains[slot]
+                        .1
+                        .deltas(buffer, clip, newest as i64, hop, heard),
+                    None => unaligned.deltas(buffer, clip, -1, hop, heard),
                 };
                 for (older, slide) in [(0.0, delta), (1.0, previous)] {
                     let index = newest - older;
@@ -2644,8 +2709,10 @@ impl AudioNode for AudioClipNode {
                         let along = (clip_frame - anchor) / hop; // 0..2
                         0.5 - 0.5 * (std::f64::consts::PI * along).cos()
                     } as f32;
-                    let source =
-                        clip.source_at_offset(clip.grain_offset(clip_frame, anchor) + slide);
+                    let source = clip.source_at_offset(
+                        clip.grain_offset_heard(clip_frame, grain_centre(index as i64, hop), heard)
+                            + slide,
+                    );
                     if source < 0.0 {
                         continue;
                     }
@@ -2664,10 +2731,22 @@ impl AudioNode for AudioClipNode {
                     .process(&mut sides[..channels], &clip.filter, ctx.transport.bpm);
             }
 
-            for (channel, out) in ctx.outputs.iter_mut().take(channels).enumerate() {
-                let side = if channel == 0 { left_gain } else { right_gain };
+            // A lane on the clip's pan moves it sample by sample (#54).
+            if placement.pan_curve.is_empty() {
+                for (channel, out) in ctx.outputs.iter_mut().take(channels).enumerate() {
+                    let side = if channel == 0 { left_gain } else { right_gain };
+                    for frame in 0..frames {
+                        out[frame] += scratch[channel][frame] * side;
+                    }
+                }
+            } else {
                 for frame in 0..frames {
-                    out[frame] += scratch[channel][frame] * side;
+                    let pan = placement.pan_at(start + frame as i64).unwrap_or(clip.pan);
+                    let (left, right) = clip_pan(pan);
+                    for (channel, out) in ctx.outputs.iter_mut().take(channels).enumerate() {
+                        let side = if channel == 0 { left } else { right };
+                        out[frame] += scratch[channel][frame] * side;
+                    }
                 }
             }
         }

@@ -152,17 +152,24 @@ pub fn rack_layout_at(body: Rect, metrics: &Metrics, count: usize, scroll: f32) 
     if metrics.row_height > 0.0 && !list.is_empty() {
         let visible = (list.height / metrics.row_height).floor() as usize;
         capacity = visible;
-        let at = scroll.max(0.0).min(count.saturating_sub(1) as f32);
-        let first = at.floor() as usize;
-        let fraction = at - first as f32;
-        let peek = usize::from(fraction > 0.0);
-        for (slot, index) in (first..count).take(visible + peek).enumerate() {
+        // Any place, past either end too while the rack gives under the
+        // wheel — `browser::rows` says why; a row partly inside is kept
+        // and the renderer clips it to the list.
+        let at = scroll.clamp(-(visible as f32), count as f32);
+        let first = at.floor().max(0.0) as usize;
+        for index in first..count {
             let frame = Rect::new(
                 list.x,
-                list.y + (slot as f32 - fraction) * metrics.row_height,
+                list.y + (index as f32 - at) * metrics.row_height,
                 list.width,
                 metrics.row_height,
             );
+            if frame.y >= list.bottom() - 0.01 {
+                break;
+            }
+            if frame.bottom() <= list.y + 0.01 {
+                continue;
+            }
             // The switches sit at the right-hand end, solo then mute, so the
             // name has the whole of the rest — soundfont names are long.
             let mute = Rect::new(

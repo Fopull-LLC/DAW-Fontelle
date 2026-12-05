@@ -18,7 +18,7 @@ midly = { version = "0.5.3", default-features = false, features = ["std"] }
 notify = "8.2.0"
 slotmap = "1.1.1"
 soundfont = "0.1.0"
-symphonia = { version = "0.6.1", features = ["wav", "flac", "mp3", "vorbis"] }
+symphonia = { version = "0.6.1", features = ["wav", "flac", "mp3", "vorbis", "aac", "alac", "isomp4", "aiff"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 # A file's name by its contents (`content_hash.rs`, docs/collab-plan.md §7.1).

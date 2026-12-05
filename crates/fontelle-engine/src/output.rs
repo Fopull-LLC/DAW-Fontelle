@@ -1230,6 +1230,17 @@ fn render_state(state: &mut OutputState, data: &mut [f32], channels: usize) {
                     data[(written + i) * channels + c] = sample;
                 }
             }
+            // A seek while playing, faded: out at the old place, in at the
+            // new (board report #62 — the screech of a drag along the time
+            // bar was every voice cut mid-wave, over and over).
+            if step.fade_out || step.fade_in {
+                let from = written * channels;
+                declick(
+                    &mut data[from..from + frames * channels],
+                    channels,
+                    step.fade_in,
+                );
+            }
             // Measured off the samples already being copied, so knowing
             // whether the graph is still making sound costs nothing beyond
             // the compare. It is what lets a stopped transport go back to
@@ -1244,6 +1255,27 @@ fn render_state(state: &mut OutputState, data: &mut [f32], channels: usize) {
         }
 
         written += frames;
+    }
+}
+
+/// **RT.** Ramps interleaved `data` of `channels` channels down to silence
+/// over its length, or up from silence when `rising` — the fade either side
+/// of a jump while playing ([`crate::SEEK_FADE_FRAMES`]).
+pub fn declick(data: &mut [f32], channels: usize, rising: bool) {
+    let channels = channels.max(1);
+    let frames = data.len() / channels;
+    if frames == 0 {
+        return;
+    }
+    for (i, frame) in data.chunks_mut(channels).enumerate() {
+        let gain = if rising {
+            i as f32 / frames as f32
+        } else {
+            1.0 - (i + 1) as f32 / frames as f32
+        };
+        for sample in frame {
+            *sample *= gain;
+        }
     }
 }
 

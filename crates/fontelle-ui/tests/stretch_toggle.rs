@@ -168,6 +168,8 @@ fn stretch_is_off_until_it_is_turned_on_and_a_second_press_turns_it_back_off() {
     // `turning_the_switch_off_freezes_the_selection`.
     assert!(timeline.toggle_stretch(&[]).is_empty());
     assert!(timeline.stretch());
+    // Through Resample and back round to Off (the three modes, below).
+    assert!(timeline.toggle_stretch(&[]).is_empty());
     assert!(timeline.toggle_stretch(&[]).is_empty());
     assert!(!timeline.stretch());
     timeline.set_stretch(true);
@@ -196,9 +198,13 @@ fn with_stretch_on_the_first_step_makes_the_clip_follow_its_block_and_then_resiz
     let mut timeline = Timeline::new(view());
     timeline.set_stretch(true);
     let edits = drag_edge(&mut timeline, &clips, &clips[0], 1.0);
+    // Stretch, which keeps the pitch, not Resample (Ty, 2026-12-04: *"every
+    // time stretch is enabled and you drag a clip … it always forces
+    // resample to be on … i am trying to just stretch it without having it
+    // repitch"*).
     assert_eq!(
         stretch_edits(&edits),
-        vec![(vec![id], ClipStretch::Resample)]
+        vec![(vec![id], ClipStretch::Stretch)]
     );
     assert!(has_resize(&edits), "{edits:?}");
     // The mode before the size: the resize has to land on a clip that
@@ -284,7 +290,7 @@ fn turning_the_switch_off_freezes_the_stretched_clips_in_the_selection() {
     let clips = vec![audio(id, BAR, BAR, true)];
     let mut timeline = Timeline::new(view());
     timeline.select(vec![id]);
-    timeline.set_stretch(true);
+    timeline.set_stretch_mode(ClipStretch::Resample);
     // Off: the one gesture that freezes.
     let edits = timeline.toggle_stretch(&clips);
     assert_eq!(stretch_edits(&edits), vec![(vec![id], ClipStretch::Off)]);
@@ -307,7 +313,7 @@ fn only_the_audio_clips_in_a_selection_are_given_a_mode() {
     let edits = drag_edge(&mut timeline, &clips, &clips[0], 1.0);
     assert_eq!(
         stretch_edits(&edits),
-        vec![(vec![ids[0]], ClipStretch::Resample)]
+        vec![(vec![ids[0]], ClipStretch::Stretch)]
     );
     let resized: Vec<ClipId> = edits
         .iter()
@@ -351,7 +357,7 @@ fn the_switch_is_read_at_the_press_and_not_again_during_the_drag() {
     );
     assert_eq!(
         stretch_edits(&edits),
-        vec![(vec![id], ClipStretch::Resample)]
+        vec![(vec![id], ClipStretch::Stretch)]
     );
 }
 
@@ -403,7 +409,7 @@ fn a_shift_drag_with_stretch_on_loops_a_stretched_pass() {
     let edits = drag_edge(&mut timeline, &clips, &clips[0], 3.0);
     assert_eq!(
         stretch_edits(&edits),
-        vec![(vec![id], ClipStretch::Resample)]
+        vec![(vec![id], ClipStretch::Stretch)]
     );
     assert!(
         edits.iter().any(
@@ -651,4 +657,52 @@ fn dragging_a_fade_handle_asks_for_a_fraction_of_the_file() {
         (fraction - 0.5).abs() < 1e-3,
         "a quarter of the block is half the file: {fraction}"
     );
+}
+
+// ------------------------------------------------- the switch's three modes ---
+//
+// Ty, 2026-12-04: *"making a stretch and resample mode … i just want the
+// process of audio editing to feel much more intuitive currently it feels
+// like i'm fighting the program."* The chip says which of the three a drag
+// means — trim, stretch keeping the pitch, or resample — and a press steps
+// through them. A clip that already stretches keeps its own mode whatever
+// the chip says: the chip is what an edge drag gives a clip that has none.
+
+#[test]
+fn the_switch_steps_through_off_stretch_and_resample() {
+    let mut timeline = Timeline::new(view());
+    assert_eq!(timeline.stretch_mode(), ClipStretch::Off);
+    timeline.toggle_stretch(&[]);
+    assert_eq!(timeline.stretch_mode(), ClipStretch::Stretch);
+    timeline.toggle_stretch(&[]);
+    assert_eq!(timeline.stretch_mode(), ClipStretch::Resample);
+    assert!(timeline.stretch(), "resample is a way of stretching");
+    timeline.toggle_stretch(&[]);
+    assert_eq!(timeline.stretch_mode(), ClipStretch::Off);
+}
+
+#[test]
+fn with_resample_chosen_a_drag_gives_a_plain_clip_resample() {
+    let id = new_id();
+    let clips = vec![audio(id, BAR, BAR, false)];
+    let mut timeline = Timeline::new(view());
+    timeline.set_stretch_mode(ClipStretch::Resample);
+    let edits = drag_edge(&mut timeline, &clips, &clips[0], 1.0);
+    assert_eq!(
+        stretch_edits(&edits),
+        vec![(vec![id], ClipStretch::Resample)]
+    );
+}
+
+#[test]
+fn stepping_from_stretch_to_resample_leaves_the_selected_clips_alone() {
+    // Only the way to Off freezes; between the two stretching modes the chip
+    // is about the next drag, not the clips already stretched.
+    let id = new_id();
+    let clips = vec![audio(id, BAR, BAR, true)];
+    let mut timeline = Timeline::new(view());
+    timeline.select(vec![id]);
+    timeline.set_stretch_mode(ClipStretch::Stretch);
+    assert!(timeline.toggle_stretch(&clips).is_empty());
+    assert_eq!(timeline.stretch_mode(), ClipStretch::Resample);
 }

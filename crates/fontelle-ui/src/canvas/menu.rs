@@ -119,6 +119,10 @@ pub struct ContextMenu {
     pub entries: Vec<MenuEntry>,
     /// How far down the list has been scrolled, in pixels.
     scroll: f32,
+    /// How far past an end it is giving under the wheel or a touchpad, in
+    /// pixels — the rows sit at `scroll + give` (Ty, 2026-11-13: *"doesnt
+    /// spring when you go over"*).
+    give: f32,
     /// One row's height, and the height of all of them together. Kept so that
     /// scrolling is a function of the menu alone rather than a re-layout
     /// needing the caller to have kept the anchor and the bounds.
@@ -139,6 +143,7 @@ impl Default for ContextMenu {
             rows: Vec::new(),
             entries: Vec::new(),
             scroll: 0.0,
+            give: 0.0,
             row: 0.0,
             content: 0.0,
             per_column: 1,
@@ -355,10 +360,36 @@ impl ContextMenu {
             return;
         }
         self.scroll = scroll;
+        self.place();
+    }
+
+    /// The give past an end, `give` pixels (negative past the top): the
+    /// rows move by it and the scroll does not.
+    pub fn set_give(&mut self, give: f32) {
+        let give = if give.is_finite() { give } else { 0.0 };
+        if give == self.give {
+            return;
+        }
+        self.give = give;
+        self.place();
+    }
+
+    /// Where the rows can be seen: the frame inside its padding. A row
+    /// partly outside is drawn clipped to it, and only clicked inside it.
+    pub fn room(&self) -> Rect {
+        Rect::new(
+            self.frame.x,
+            self.frame.y + MENU_PAD,
+            self.frame.width,
+            self.visible(),
+        )
+    }
+
+    fn place(&mut self) {
         self.rows = place_rows(
             self.frame,
             self.row,
-            self.scroll,
+            self.scroll + self.give,
             self.entries.len(),
             self.per_column,
             self.column_width,
@@ -412,7 +443,10 @@ fn place_rows(
             let (column, slot) = (index / per_column, index % per_column);
             let x = frame.x + MENU_PAD + column as f32 * (column_width + COLUMN_GAP);
             let y = top + slot as f32 * row - scroll;
-            if y < top - 0.01 || y + row > top + room + 0.01 {
+            // A row partly in sight is kept, whole: the renderer clips it to
+            // the menu's room and a click outside that room misses, so a
+            // scroll slides rows in and out rather than popping them.
+            if y + row <= top + 0.01 || y >= top + room - 0.01 {
                 Rect::ZERO
             } else {
                 Rect::new(x, y, width, row).clamped()
@@ -677,6 +711,7 @@ pub fn context_menu_layout(
         rows,
         entries,
         scroll: 0.0,
+        give: 0.0,
         row,
         content,
         per_column,
@@ -700,7 +735,10 @@ pub fn context_menu_hit(menu: &ContextMenu, x: f32, y: f32) -> Option<usize> {
         .zip(menu.entries.iter())
         .enumerate()
         .position(|(index, (row, entry))| {
-            entry.enabled && row.contains(x, y) && !menu.star_rect(index).contains(x, y)
+            entry.enabled
+                && row.contains(x, y)
+                && menu.room().contains(x, y)
+                && !menu.star_rect(index).contains(x, y)
         })
 }
 
@@ -921,6 +959,7 @@ pub enum KnobMenuRow {
     PasteScale,
     CopyValue,
     PasteValue,
+    TypeValue,
 }
 
 /// A knob's right-click menu: [`automate_menu`], the pitch corrector's scale
@@ -948,6 +987,10 @@ pub fn knob_menu(name: &str, scale: bool, can_paste: bool) -> (Vec<MenuEntry>, V
         MenuEntry::disabled("Paste value")
     });
     rows.push(KnobMenuRow::PasteValue);
+    // Board report #58 (Ty, 2026-12-03): *"we should have a option to type
+    // in the value manually too"* — as Flopsynth's knobs already could.
+    entries.push(MenuEntry::new("Type value\u{2026}"));
+    rows.push(KnobMenuRow::TypeValue);
     (entries, rows)
 }
 

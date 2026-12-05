@@ -255,6 +255,45 @@ fn an_analyze_preset_changes_how_it_arms_and_keeps_the_study_it_records_into() {
 }
 
 #[test]
+fn a_master_preset_changes_how_it_sounds_and_keeps_what_the_song_measured() {
+    // The measure is the song's, not a setting: choosing "loud" must not
+    // throw away the loudness the leveler sets its one gain from (Ty,
+    // 2026-11-13: *"raise the average of the song until the average
+    // loudness is right"*).
+    let (mut project, _, master) = a_project();
+    let song = fontelle_types::MasterSong {
+        lufs: -21.5,
+        loss_db: 0.4,
+    };
+    AddInsert::with_config(
+        master,
+        EffectConfig::Master(fontelle_types::MasterConfig {
+            song: Some(song),
+            ..fontelle_types::MasterConfig::new()
+        }),
+    )
+    .apply(&mut project)
+    .unwrap();
+    let preset = EffectConfig::Master(fontelle_types::MasterConfig::from_preset(
+        fontelle_types::MasterPreset::Loud,
+    ));
+    ApplyPreset::new(
+        PresetTarget::Insert {
+            track: master,
+            index: 0,
+        },
+        an_effect_preset(preset, "loud"),
+    )
+    .apply(&mut project)
+    .unwrap();
+    let EffectConfig::Master(now) = project.mixer.tracks[master].inserts[0].config else {
+        panic!("not a Master any more");
+    };
+    assert_eq!(now.target_lufs, -9.0, "the preset applied");
+    assert_eq!(now.song, Some(song), "and the song's measure stayed");
+}
+
+#[test]
 fn a_preset_for_a_different_effect_is_refused_rather_than_switching_the_slot() {
     // The opposite of the channel, and deliberately: a slot's kind is chosen
     // from the "+ effect" menu, so a reverb preset dropped on a gate is a

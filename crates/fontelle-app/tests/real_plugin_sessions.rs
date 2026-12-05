@@ -73,6 +73,7 @@ fn a_session(dir: &Path) -> Session {
     };
     std::fs::write(dir.join("settings.json"), settings.to_json()).unwrap();
     let mut session = common::a_session_for(common::a_project_with_a_clip(2, 120.0, SR))
+        .with_installed_plugins()
         .with_settings_path(dir.join("settings.json"))
         .with_headless_plugin_editors()
         .with_plugin_prober(studio_prober());

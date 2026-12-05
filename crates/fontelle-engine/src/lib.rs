@@ -66,7 +66,7 @@ pub use nodes::{
 pub use output::{
     ASIO_HELPER_HOST, AudioOutput, CallbackSlot, DEFAULT_OUTPUT_BUFFER, EXCLUSIVE_AUTOMATIC,
     LOW_LATENCY_AUTOMATIC, OutputChoice, OutputHealth, OutputStats, OutputStatus,
-    WASAPI_EXCLUSIVE_HOST, WASAPI_LOW_LATENCY_HOST, asio_driver_names, asio_helper_path,
+    WASAPI_EXCLUSIVE_HOST, WASAPI_LOW_LATENCY_HOST, asio_driver_names, asio_helper_path, declick,
     default_output_host_name, latency_label, low_latency_period, open_asio_panel,
     output_buffer_sizes, output_device_names, output_host_names,
 };
@@ -86,7 +86,8 @@ pub use spectrum_tap::SpectrumTap;
 pub use study_player::{StudyAudio, StudyPlayer, StudyPlayerNode};
 pub use timeline_channel::{TimelinePublisher, TimelineSource, timeline_channel};
 pub use transport::{
-    Clicks, MAX_CLICKS, Step, Transport, TransportReader, TransportSnapshot, TransportState,
+    Clicks, MAX_CLICKS, SEEK_FADE_FRAMES, SEEK_SPACING_FRAMES, Step, Transport, TransportReader,
+    TransportSnapshot, TransportState,
 };
 pub use tune_tap::{TUNE_TRACE_FRAMES, TuneTap};
 pub use vocal::{SungPhrase, VocalNode, VocalPlayer, VocalTable};

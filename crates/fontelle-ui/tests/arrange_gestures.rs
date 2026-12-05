@@ -88,8 +88,11 @@ fn at(
     tick: Tick,
     lane: usize,
 ) -> (f32, f32) {
+    // Clear of the left edge, which is a grip on a part too since Ty's
+    // 2026-12-04 *"make it so you can do the same from the left"* — a press
+    // a point in from it is a trim, not a move.
     (
-        timeline_tick_to_x(view, l.grid, tick) + 1.0,
+        timeline_tick_to_x(view, l.grid, tick) + 12.0,
         fontelle_ui::canvas::lane_to_y(view, l.grid, lane) + 1.0,
     )
 }
@@ -446,7 +449,7 @@ fn an_edge_drag_with_the_switch_on_still_turns_stretching_on() {
         edits.iter().any(|edit| matches!(
             edit,
             ArrangeEdit::SetStretch {
-                stretch: fontelle_types::ClipStretch::Resample,
+                stretch: fontelle_types::ClipStretch::Stretch,
                 ..
             }
         )),

@@ -27,7 +27,7 @@ use crate::{Clip, ClipSource, TempoMap};
 pub fn is_window(clip: &Clip) -> bool {
     match &clip.source {
         ClipSource::Audio(data) => {
-            data.stretch == ClipStretch::Off
+            data.stretch.at_own_speed()
                 && data.loop_mode == ClipLoopMode::Once
                 && !clip.loop_length.is_some_and(|period| period > 0)
         }
@@ -52,11 +52,27 @@ pub fn file_frames_per_sample(tempo: &TempoMap, data: &AudioClipData) -> f64 {
     data.read_ratio(data.sample_rate, tempo.sample_rate_hz(), 0) * data.time_rate()
 }
 
-/// How many file frames the stretch of block from `from` to `to` covers.
-/// Signed: negative when `to` is before `from`.
+/// How many file frames the stretch of block from `from` (the clip's
+/// start) to `to` covers. Signed: negative when `to` is before `from`.
+///
+/// Measured at the tempo the clip belongs to (`AudioClipData::tempo`, or
+/// the box's at `from`), not the tempo it is heard at: a clip at its own
+/// speed is anchored to its ticks, so a slower song stretches it rather
+/// than uncovering more of the take (Ty, 2026-12-04).
+///
+/// A clip that ignores the tempo is measured at the tempo it is heard at:
+/// its seconds are its seconds.
 pub fn file_frames_over(tempo: &TempoMap, data: &AudioClipData, from: Tick, to: Tick) -> Sample {
-    let samples = tempo.tick_to_sample(to) - tempo.tick_to_sample(from);
-    (samples as f64 * file_frames_per_sample(tempo, data)).round() as Sample
+    if data.stretch == ClipStretch::IgnoreTempo {
+        let samples = tempo.tick_to_sample(to) - tempo.tick_to_sample(from);
+        return (samples as f64 * file_frames_per_sample(tempo, data)).round() as Sample;
+    }
+    let bpm = data
+        .tempo
+        .filter(|bpm| *bpm > 0.0 && bpm.is_finite())
+        .unwrap_or_else(|| tempo.tempo_at(from));
+    let seconds = (to - from) as f64 / fontelle_types::PPQN as f64 * 60.0 / bpm;
+    (seconds * f64::from(data.sample_rate) * data.time_rate()).round() as Sample
 }
 
 /// Makes a window clip's trim what its block shows: the far end of the trim
@@ -134,6 +150,11 @@ pub fn clamp_front(tempo: &TempoMap, clip: &Clip, wanted: Tick, shortest: Tick) 
     let ClipSource::Audio(data) = &clip.source else {
         return front;
     };
+    // A stretched take has no start to stop at: it fills whatever block it
+    // is given, from whichever end that block grew.
+    if data.stretch.follows_block() && !repeats(clip) {
+        return front;
+    }
     // How far left the take goes, in the units the edge moves through.
     if repeats(clip) {
         // A loop on the arrangement has a pass before every pass; one coming
@@ -154,8 +175,12 @@ pub fn clamp_front(tempo: &TempoMap, clip: &Clip, wanted: Tick, shortest: Tick) 
     };
     let fits = |at: Tick| -> bool {
         let needed = match data.stretch {
-            ClipStretch::Off => -file_frames_over(tempo, data, clip.start, at),
-            ClipStretch::Resample => proportional_frames(clip, data, clip.start - at),
+            ClipStretch::Off | ClipStretch::IgnoreTempo => {
+                -file_frames_over(tempo, data, clip.start, at)
+            }
+            ClipStretch::Resample | ClipStretch::Stretch => {
+                proportional_frames(clip, data, clip.start - at)
+            }
         };
         needed <= before
     };

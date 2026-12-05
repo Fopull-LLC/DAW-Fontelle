@@ -175,12 +175,29 @@ fn the_block_is_told_how_long_the_file_is_and_the_length_does_not_move_it() {
 }
 
 #[test]
-fn the_files_length_follows_the_tempo_because_it_is_measured_in_ticks() {
-    // At 60 the same half second is half a beat. The natural length is a
-    // fact about the file *on this song*, and a tempo change moves it — the
-    // opposite of a stretched clip, whose block is the constant.
+fn the_files_length_keeps_its_beats_when_the_song_changes_tempo() {
+    // Half a second at 120 is one beat, and a take at its own speed follows
+    // the song's tempo (Ty, 2026-12-04: *"similar to how fl just
+    // automatically restretches everything"*): at 60 it is still one beat,
+    // played at half speed at its own pitch.
     let dir = scratch("tempo");
     let (mut session, clip) = with_a_take(&dir);
+    session.set_tempo(60.0);
+    let info = session.clips().into_iter().find(|c| c.id == clip).unwrap();
+    assert_eq!(info.audio.natural_length, PPQN);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// *Ignore tempo* is the old Off: the take is half a second whatever the
+/// song does, so at 60 it is half a beat.
+#[test]
+fn a_take_that_ignores_the_tempo_keeps_its_seconds() {
+    let dir = scratch("ignore");
+    let (mut session, clip) = with_a_take(&dir);
+    let mut data = session.audio_clip(clip).unwrap();
+    data.stretch = ClipStretch::IgnoreTempo;
+    session.set_audio_clip(clip, data);
+    session.end_gesture();
     session.set_tempo(60.0);
     let info = session.clips().into_iter().find(|c| c.id == clip).unwrap();
     assert_eq!(info.audio.natural_length, PPQN / 2);
@@ -534,6 +551,39 @@ fn a_stretched_clip_draws_its_pitch_because_the_block_is_the_constant() {
         (pitched - 0.25).abs() < 0.05,
         "an octave up over a fixed block is through the file in half of it, \
          so the sound stops a quarter of the way along — got {pitched}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn turning_a_pitch_keeping_stretch_off_keeps_its_speed_and_its_pitch() {
+    // Board report #60. A clip in `Stretch` squeezed to half its block plays
+    // twice as fast at its own pitch; frozen, that is a speed of two and a
+    // pitch of nothing — the same sound, now a window onto it.
+    let dir = scratch("freeze-stretch");
+    let (mut session, clip) = with_a_take(&dir);
+    session.arrange(ArrangeEdit::SetStretch {
+        ids: vec![clip],
+        stretch: ClipStretch::Stretch,
+    });
+    assert_eq!(
+        session.audio_clip(clip).unwrap().stretch,
+        ClipStretch::Stretch
+    );
+    session.arrange(ArrangeEdit::Resize {
+        ids: vec![clip],
+        tick_delta: -(PPQN / 2),
+    });
+    session.arrange(ArrangeEdit::SetStretch {
+        ids: vec![clip],
+        stretch: ClipStretch::Off,
+    });
+    let data = session.audio_clip(clip).unwrap();
+    assert!((data.speed - 2.0).abs() < 0.01, "speed {}", data.speed);
+    assert!(
+        data.pitch_semitones.abs() < 0.01,
+        "the pitch was never moved: {}",
+        data.pitch_semitones
     );
     std::fs::remove_dir_all(&dir).ok();
 }

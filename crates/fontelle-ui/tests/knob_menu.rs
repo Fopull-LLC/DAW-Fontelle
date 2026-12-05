@@ -22,6 +22,7 @@ fn the_menu_offers_copy_and_paste_after_automation() {
             KnobMenuRow::Automate,
             KnobMenuRow::CopyValue,
             KnobMenuRow::PasteValue,
+            KnobMenuRow::TypeValue,
         ]
     );
     assert_eq!(entries[0].label, "Cutoff");
@@ -57,6 +58,21 @@ fn the_correctors_scale_rows_stay_and_the_value_rows_follow_them() {
             KnobMenuRow::PasteScale,
             KnobMenuRow::CopyValue,
             KnobMenuRow::PasteValue,
+            KnobMenuRow::TypeValue,
         ]
     );
+}
+
+/// Board report #58 (Ty, 2026-12-03): *"when right clicking a knob we have
+/// copy and paste value but we should have a option to type in the value
+/// manually too"*.
+#[test]
+fn every_knob_can_be_typed_into() {
+    let (entries, rows) = knob_menu("Cutoff", false, false);
+    let typed = rows
+        .iter()
+        .position(|r| *r == KnobMenuRow::TypeValue)
+        .unwrap();
+    assert_eq!(entries[typed].label, "Type value\u{2026}");
+    assert!(entries[typed].enabled);
 }

@@ -334,6 +334,13 @@ pub struct Project {
     /// Defaulted, so a project from before keys opens with none.
     #[serde(default)]
     pub key: Option<fontelle_types::KeyScale>,
+    /// Where the key changes (board report #59): each holds from its bar
+    /// until the next, and [`key`](Self::key) holds before the first. Kept
+    /// in bar order, one a bar ([`SetKeyChange`](crate::SetKeyChange)), and
+    /// written only when there are some, so a song without saves exactly as
+    /// it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_changes: Vec<fontelle_types::KeyChange>,
     pub channels: Arena<ChannelId, Channel>,
     pub mixer: Mixer,
     /// Visual only — TDD §10.3.
@@ -559,6 +566,23 @@ impl Project {
         fontelle_types::Meter::with_song(&self.signature(), &self.meter_changes)
     }
 
+    /// The key the song is in at bar `bar` (from 0): the last change at or
+    /// before it, or the song's own key before any.
+    pub fn key_at_bar(&self, bar: u32) -> Option<fontelle_types::KeyScale> {
+        match self.key_changes.iter().rev().find(|c| c.bar <= bar) {
+            Some(change) => change.key.clone(),
+            None => self.key.clone(),
+        }
+    }
+
+    /// [`key_at_bar`](Self::key_at_bar), at a tick, through the song's bars.
+    pub fn key_at(&self, tick: fontelle_types::Tick) -> Option<fontelle_types::KeyScale> {
+        if self.key_changes.is_empty() {
+            return self.key.clone();
+        }
+        self.key_at_bar(self.meter().bar_at(tick.max(0)).0)
+    }
+
     pub fn sync_hash(&self) -> u64 {
         let mut json = serde_json::to_value(self).expect("a project always writes");
         if let Some(song) = json.as_object_mut() {
@@ -688,6 +712,7 @@ impl Project {
             beat_unit: default_beat_unit(),
             beat_groups: Vec::new(),
             meter_changes: Vec::new(),
+            key_changes: Vec::new(),
             key: None,
             channels: Arena::default(),
             mixer,

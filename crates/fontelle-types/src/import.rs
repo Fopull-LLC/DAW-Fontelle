@@ -38,8 +38,14 @@ impl FolderKind {
             Self::Scores => &["fsc"],
             // What `symphonia` is built with here. Listing a format nothing
             // can open would be a lie, which is the same rule that keeps
-            // `.sf3` out of the soundfont bank.
-            Self::Audio => &["wav", "wave", "flac", "mp3", "ogg", "oga"],
+            // `.sf3` out of the soundfont bank. A video is here for the
+            // sound in it (board report #53: *"drag mp4 mov m4a etc. files
+            // into fontelle"*): MP4, MOV and M4A are one container, and the
+            // AAC or ALAC inside it is read; the picture is passed over.
+            Self::Audio => &[
+                "wav", "wave", "flac", "mp3", "ogg", "oga", "aiff", "aif", "m4a", "mp4", "m4v",
+                "mov",
+            ],
         }
     }
 

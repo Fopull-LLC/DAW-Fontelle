@@ -472,11 +472,23 @@ fn a_clip_says_whether_it_follows_the_tempo() {
     );
     assert_eq!(audio_row_value(&clip, AudioField::Stretch), "Off");
 
-    let on = stepped(a_clip(), AudioField::Stretch, 1, 1);
-    assert_eq!(on.stretch, ClipStretch::Resample);
-    assert_eq!(audio_row_value(&on, AudioField::Stretch), "Resample");
+    // Off, Stretch, Resample, and Ignore tempo — a take that plays at its
+    // recorded speed and pitch whatever the song's tempo does (Ty,
+    // 2026-12-04: *"a setting in addition to off stretch and resample called
+    // off + ignore tempo or something along those lines that cleanly
+    // communicates what the setting does"*).
+    let mut clip = a_clip();
+    for (mode, says) in [
+        (ClipStretch::Stretch, "Stretch"),
+        (ClipStretch::Resample, "Resample"),
+        (ClipStretch::IgnoreTempo, "Ignore tempo"),
+    ] {
+        clip = stepped(clip, AudioField::Stretch, 1, 1);
+        assert_eq!(clip.stretch, mode);
+        assert_eq!(audio_row_value(&clip, AudioField::Stretch), says);
+    }
     // And it wraps, like every other choice here.
-    let back = stepped(on, AudioField::Stretch, 1, 1);
+    let back = stepped(clip, AudioField::Stretch, 1, 1);
     assert_eq!(back.stretch, ClipStretch::Off);
 }
 

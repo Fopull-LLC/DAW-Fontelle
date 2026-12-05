@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use fontelle_model::{ClipSource, Project, TempoMap};
 use fontelle_types::{
     AudioPlacement, ChannelId, ClipId, CompiledTimeline, EventPayload, MixerTrackId, NodeId, PPQN,
-    ParamAddress, TimedEvent,
+    ParamAddress, ParamTarget, Tick, TimedEvent,
 };
 
 use crate::collision::voice_context_for_clip;
@@ -241,6 +241,7 @@ pub fn compile_with(
                 continue; // no player for that track yet
             };
             audio_lanes.push(clip.lane);
+            let clock = loop_clock(&tempo, clip, data);
             audio.push(AudioPlacement {
                 target,
                 clip: clip_id,
@@ -254,16 +255,54 @@ pub fn compile_with(
                 // emitted again on every pass; a stream is one range that
                 // comes round — and unrolling would give a sixteen-bar
                 // one-bar loop sixteen filter states instead of one.
+                //
+                // In beats where the tempo moves inside the block — see
+                // `loop_clock` — so a pass is a bar however long a bar is.
                 repeat: match clip.loop_length.filter(|p| *p > 0) {
-                    Some(period) => {
-                        tempo.tick_to_sample(clip.start + period) - tempo.tick_to_sample(clip.start)
-                    }
+                    Some(period) => match &clock {
+                        Some(clock) => clock.span(period),
+                        None => {
+                            tempo.tick_to_sample(clip.start + period)
+                                - tempo.tick_to_sample(clip.start)
+                        }
+                    },
                     None => 0,
                 },
                 // A block that begins part-way through its cycle — the right
                 // half of a cut through a looping clip.
-                phase: tempo.tick_to_sample(clip.start + data.loop_phase.max(0))
-                    - tempo.tick_to_sample(clip.start),
+                phase: match &clock {
+                    Some(clock) => clock.span(data.loop_phase.max(0)),
+                    None => {
+                        tempo.tick_to_sample(clip.start + data.loop_phase.max(0))
+                            - tempo.tick_to_sample(clip.start)
+                    }
+                },
+                warp: clip_warp(project, &tempo, clip, data),
+                beats: clock.map(|clock| clock.beats).unwrap_or_default(),
+                gain_curve: clip_curve(
+                    project,
+                    &tempo,
+                    clip,
+                    ParamTarget::ClipGain(clip_id),
+                    data.gain(),
+                    |v| {
+                        10f32.powf(
+                            (fontelle_types::MIN_CLIP_GAIN_DB
+                                + v as f32
+                                    * (fontelle_types::MAX_CLIP_GAIN_DB
+                                        - fontelle_types::MIN_CLIP_GAIN_DB))
+                                / 20.0,
+                        )
+                    },
+                ),
+                pan_curve: clip_curve(
+                    project,
+                    &tempo,
+                    clip,
+                    ParamTarget::ClipPan(clip_id),
+                    data.pan,
+                    |v| (v as f32 * 2.0 - 1.0).clamp(-1.0, 1.0),
+                ),
                 data: data.clone(),
             });
             continue;
@@ -293,6 +332,15 @@ pub fn compile_with(
                 // looping, and playing it on every pass would be a
                 // second, invisible loop.
                 if period.is_some_and(|p| note.start >= p) {
+                    continue;
+                }
+                // Nor one before the clip's front: a part's left edge trimmed
+                // in keeps the notes it passed at ticks below zero, kept and
+                // not played, as a note past the end is (Ty, 2026-12-04:
+                // *"make it so you can do the same from the left as well"*).
+                // One the edge cut through goes too — a note with no attack
+                // is not the note.
+                if note.start < 0 {
                     continue;
                 }
                 // **Per note**, not per clip: a clip may hold several
@@ -759,6 +807,214 @@ fn automated_span(
         });
     }
     span
+}
+
+/// An audio clip's time map — see `AudioPlacement::warp`.
+///
+/// - A clip that **follows its block** (Stretch, Resample) reaches each tempo
+///   change inside it at that change's share of its file (board report #60).
+/// - A clip **at its own speed** (Off) is read as if the song were at the
+///   tempo it belongs to (`AudioClipData::tempo`, or the box's at its start):
+///   slowed where the song is slower, quickened where it is faster, so each
+///   beat in the take stays on its beat (Ty, 2026-12-04: *"similar to how fl
+///   just automatically restretches everything"*).
+///
+/// A repeating clip, or a cut that begins part-way into its cycle, has no
+/// single front to measure from: it is read at one rate, the tempo at its
+/// start against the one it belongs to.
+fn clip_warp(
+    project: &Project,
+    tempo: &TempoMap,
+    clip: &fontelle_model::Clip,
+    data: &fontelle_types::AudioClipData,
+) -> Vec<(fontelle_types::Sample, f64)> {
+    if clip.length <= 0 {
+        return Vec::new();
+    }
+    let (start, end) = (clip.start, clip.start + clip.length);
+    let origin = tempo.tick_to_sample(start);
+    let frames = tempo.tick_to_sample(end) - origin;
+    let repeating = clip.loop_length.is_some_and(|p| p > 0) || data.loop_phase > 0;
+    let inside = || {
+        tempo
+            .segments()
+            .iter()
+            .filter(move |s| s.start_tick > start && s.start_tick < end)
+    };
+    if data.stretch.follows_block() {
+        if repeating || inside().next().is_none() {
+            return Vec::new();
+        }
+        let mut warp: Vec<(fontelle_types::Sample, f64)> = inside()
+            .map(|s| {
+                (
+                    tempo.tick_to_sample(s.start_tick) - origin,
+                    (s.start_tick - start) as f64 / clip.length as f64 * frames as f64,
+                )
+            })
+            .collect();
+        warp.push((frames, frames as f64));
+        return warp;
+    }
+    // At its own speed whatever the tempo does: read evenly, every second
+    // of it a second.
+    if data.stretch == fontelle_types::ClipStretch::IgnoreTempo {
+        return Vec::new();
+    }
+    // At its own speed, at the tempo it belongs to.
+    let belongs = data
+        .tempo
+        .filter(|bpm| *bpm > 0.0 && bpm.is_finite())
+        .unwrap_or_else(|| project.tempo_map.tempo_at(start));
+    let same = |bpm: f64| (bpm - belongs).abs() <= belongs * 1e-9;
+    let rate = tempo.sample_rate_hz();
+    // Song samples at the tempo it belongs to, for `ticks` of clip.
+    let reference = |ticks: Tick| ticks as f64 / PPQN as f64 * 60.0 / belongs * rate;
+    if repeating {
+        // The pass is read on the loop's beat clock (`loop_clock`), at the
+        // tempo of the block's front: one rate for the whole of it, the
+        // clock taking care of every change after.
+        let here = tempo.tempo_at(start);
+        if same(here) {
+            return Vec::new();
+        }
+        let clock = loop_clock(tempo, clip, data);
+        let span = |ticks: Tick| match &clock {
+            Some(clock) => clock.span(ticks),
+            None => tempo.tick_to_sample(start + ticks) - origin,
+        };
+        let pass = clip
+            .loop_length
+            .filter(|p| *p > 0)
+            .map_or_else(|| span(clip.length), span);
+        return vec![(pass, pass as f64 * here / belongs)];
+    }
+    if same(tempo.tempo_at(start)) && inside().all(|s| same(s.bpm)) {
+        return Vec::new();
+    }
+    let mut warp: Vec<(fontelle_types::Sample, f64)> = inside()
+        .map(|s| {
+            (
+                tempo.tick_to_sample(s.start_tick) - origin,
+                reference(s.start_tick - start),
+            )
+        })
+        .collect();
+    warp.push((frames, reference(clip.length)));
+    warp
+}
+
+/// A repeating clip's beat clock, where the tempo moves inside its block:
+/// the placement's [`beats`](fontelle_types::AudioPlacement::beats), and the
+/// samples a tick lasts at the block's front, which its pass and phase are
+/// measured in. `None` for a clip that does not repeat — its warp follows
+/// the tempo already — or one under a single tempo, where a beat position
+/// is a song sample and the placement is exactly what it always was.
+struct LoopClock {
+    beats: Vec<(fontelle_types::Sample, f64)>,
+    per_tick: f64,
+}
+
+impl LoopClock {
+    /// `ticks` of the clip on the clock, in its samples.
+    fn span(&self, ticks: Tick) -> fontelle_types::Sample {
+        (ticks as f64 * self.per_tick).round() as fontelle_types::Sample
+    }
+}
+
+fn loop_clock(
+    tempo: &TempoMap,
+    clip: &fontelle_model::Clip,
+    data: &fontelle_types::AudioClipData,
+) -> Option<LoopClock> {
+    let repeating = clip.loop_length.is_some_and(|p| p > 0) || data.loop_phase > 0;
+    // A take that ignores the tempo comes round every pass's worth of its
+    // own seconds, as measured at the block's front.
+    let ignores = data.stretch == fontelle_types::ClipStretch::IgnoreTempo;
+    if !repeating || ignores || clip.length <= 0 {
+        return None;
+    }
+    let (start, end) = (clip.start, clip.start + clip.length);
+    let origin = tempo.tick_to_sample(start);
+    let per_tick = tempo.sample_rate_hz() * 60.0 / (tempo.tempo_at(start) * PPQN as f64);
+    // Each tempo segment inside the block is a point where the clock's rate
+    // changes; between them the tempo is steady, so a straight line is
+    // exact.
+    let mut beats: Vec<(fontelle_types::Sample, f64)> = tempo
+        .segments()
+        .iter()
+        .filter(|s| s.start_tick > start && s.start_tick < end)
+        .map(|s| {
+            (
+                tempo.tick_to_sample(s.start_tick) - origin,
+                (s.start_tick - start) as f64 * per_tick,
+            )
+        })
+        .collect();
+    if beats.is_empty() {
+        return None;
+    }
+    beats.push((
+        tempo.tick_to_sample(end) - origin,
+        clip.length as f64 * per_tick,
+    ));
+    Some(LoopClock { beats, per_tick })
+}
+
+/// How finely a lane on a clip's own knob is sampled into its curve: a
+/// sixty-fourth note, read between points in a straight line.
+const CLIP_CURVE_STEP: Tick = PPQN / 16;
+
+/// A lane aimed at one of an audio clip's own knobs (board report #54),
+/// sampled over the clip into `(song sample, value)` points through `map`
+/// from the lane's 0..1. Empty when no lane aims there. Before a lane
+/// begins the knob's own value stands, as with every lane.
+fn clip_curve(
+    project: &Project,
+    tempo: &TempoMap,
+    clip: &fontelle_model::Clip,
+    target: ParamTarget,
+    knob: f32,
+    map: impl Fn(f64) -> f32,
+) -> Vec<(fontelle_types::Sample, f32)> {
+    let address = target.address();
+    let aimed = project
+        .clips
+        .values()
+        .any(|c| !c.muted && matches!(&c.source, ClipSource::Automation(a) if a.target == address));
+    if !aimed {
+        return Vec::new();
+    }
+    let end = clip.start + clip.length;
+    let mut points: Vec<(fontelle_types::Sample, f32)> = Vec::new();
+    let mut tick = clip.start;
+    loop {
+        if let Some(value) = fontelle_model::automation_at(project, &address, tick) {
+            let at = tempo.tick_to_sample(tick);
+            // A lane that begins inside the clip: the knob's value until it
+            // does, then the lane's.
+            if points.is_empty() && tick > clip.start {
+                points.push((tempo.tick_to_sample(clip.start), knob));
+                points.push((at - 1, knob));
+            }
+            let value = map(value);
+            // A flat run is its two ends.
+            let flat = points.len() >= 2 && {
+                let n = points.len();
+                (points[n - 1].1 - value).abs() < 1e-6 && (points[n - 2].1 - value).abs() < 1e-6
+            };
+            if flat {
+                points.last_mut().expect("two points").0 = at;
+            } else {
+                points.push((at, value));
+            }
+        }
+        if tick >= end {
+            break;
+        }
+        tick = (tick + CLIP_CURVE_STEP).min(end);
+    }
+    points
 }
 
 #[cfg(test)]

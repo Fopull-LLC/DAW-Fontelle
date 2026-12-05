@@ -172,6 +172,11 @@ pub enum ScaleMenuRow {
     /// copied — the row is there to be read, and a greyed row in this menu
     /// is a heading too faint to read across a room.
     CopyNotes,
+    /// A key change at this bar (board report #59), starting as the key
+    /// that is there; the key boxes then set it.
+    AddKeyChange(u32),
+    /// The key change at this bar, taken away.
+    RemoveKeyChange(u32),
     Scale(&'static str),
 }
 

@@ -1508,6 +1508,11 @@ fn shoot_timeline_recording(
                 vocal_spans: &[],
                 tool: SHOT_TOOL.with(|tool| tool.get()),
                 stretch,
+                stretch_mode: if stretch {
+                    fontelle_types::ClipStretch::Stretch
+                } else {
+                    fontelle_types::ClipStretch::Off
+                },
                 toolbar: fontelle_ui::canvas::timeline_toolbar_layout(l.toolbar, &theme.metrics),
                 hover: None,
                 hover_clip,
@@ -1537,6 +1542,8 @@ fn shoot_timeline_recording(
                 meter: &shot_meter,
                 meter_selected: shot_selected,
                 meter_moving: None,
+                key_changes: &[],
+                key_selected: None,
                 also_selected: &[],
                 ghost,
                 captions: &captions,
@@ -9914,13 +9921,13 @@ fn the_ping_notice_fits_its_row() {
 /// with the four captions and values drawn (Ty, 2026-11-12: *"loudness
 /// readout on master would be good"*).
 #[test]
-fn a_masters_window_shows_its_loudness_under_its_name() {
+fn a_masters_window_draws_its_deck_its_cards_and_its_button() {
     use fontelle_types::ParamAddress;
     use fontelle_ui::canvas::{
-        InstrumentGroup, InstrumentParam, InstrumentView, MasterMeterView, ParamKind,
-        instrument_layout, master_meter_cells, master_meter_rects, master_meter_room,
+        InstrumentGroup, InstrumentParam, InstrumentView, MASTER_BIG_STYLE, MasterHistory,
+        MasterMeterView, ParamKind, master_layout, master_strings, master_window_size,
     };
-    use fontelle_ui::render::InstrumentChrome;
+    use fontelle_ui::render::{InstrumentChrome, MasterChrome};
 
     let theme = Theme::dark_default();
     let Some(shared) = headless() else {
@@ -9928,37 +9935,80 @@ fn a_masters_window_shows_its_loudness_under_its_name() {
     };
     let mut text = TextContext::new();
     let title = text.layout("Master \u{2014} Master", &theme.font, None);
-    let knob = |name: &str, value: f32, display: &str| InstrumentParam {
+    let knob = |name: &str, display: &str| InstrumentParam {
         address: ParamAddress::new(format!("insert/{name}")),
         label: name.to_string(),
-        value,
+        value: 0.55,
         display: display.to_string(),
         kind: ParamKind::Knob,
         automated: false,
+    };
+    let group = |name: &str, params: &[(&str, &str)]| InstrumentGroup {
+        name: name.to_string(),
+        params: params.iter().map(|(n, d)| knob(n, d)).collect(),
     };
     let view = InstrumentView {
         keys: Vec::new(),
         key: None,
         title: "Master".to_string(),
-        groups: vec![InstrumentGroup {
-            name: "Loudness".to_string(),
-            params: vec![
-                knob("Target LUFS", 0.6, "-14.0"),
-                knob("Ceiling", 0.9, "-1.0 dB"),
-                knob("Release", 0.3, "80 ms"),
-            ],
-        }],
+        groups: vec![
+            group("Clean", &[("Low cut", "28 Hz"), ("High cut", "20.0 kHz")]),
+            group(
+                "Tone",
+                &[
+                    ("Low end", "0.0 dB"),
+                    ("Mud", "0.0 dB"),
+                    ("Presence", "0.0 dB"),
+                    ("Air", "0.0 dB"),
+                ],
+            ),
+            group(
+                "Glue",
+                &[("Glue", "20%"), ("Attack", "30 ms"), ("Release", "200 ms")],
+            ),
+            group("Space", &[("Width", "100%"), ("Mono bass", "100 Hz")]),
+            group("Speakers", &[("Small speakers", "0%"), ("Check on", "off")]),
+            group(
+                "Loudness",
+                &[
+                    ("Auto level", "on"),
+                    ("Target LUFS", "-14.0"),
+                    ("Ceiling", "-1.0 dB"),
+                    ("Limit release", "80 ms"),
+                    ("Mix", "100%"),
+                ],
+            ),
+        ],
     };
     let meter = MasterMeterView {
-        loudness_lufs: -15.3,
+        momentary_lufs: -12.8,
+        short_term_lufs: -14.3,
+        integrated_lufs: -14.1,
         target_lufs: Some(-14.0),
-        level_db: 6.2,
+        level_db: 3.2,
         reduction_db: 1.4,
+        peak_db: -1.2,
+        ceiling_db: -1.0,
+        correlation: 0.86,
+        song_lufs: Some(-17.2),
+        measured: true,
+        heard_s: 40.0,
+        measuring: false,
     };
-    let (ew, eh) = (720u32, 420u32);
+    let (ew, eh) = master_window_size(&theme.metrics, &view);
     let panel = fontelle_ui::layout::editor_window_layout(ew as f32, eh as f32, &theme.metrics);
-    let mut l = instrument_layout(panel.body, &theme.metrics, &view);
-    let strip = master_meter_room(&mut l);
+    let (l, deck) = master_layout(panel.body, &theme.metrics, &view);
+    // A song: a quiet verse rising into a loud chorus, the last half minute.
+    let mut history = MasterHistory::default();
+    for i in 0..300 {
+        let t = i as f32 / 300.0;
+        let short = if t < 0.5 {
+            -24.0 + t * 8.0
+        } else {
+            -14.5 + (t * 40.0).sin()
+        };
+        history.push(short, short + 2.0 * (t * 90.0).sin());
+    }
     let mut labels = Labels::new();
     labels.ensure(&view.title, &theme.font, &mut text);
     for group in &view.groups {
@@ -9968,10 +10018,21 @@ fn a_masters_window_shows_its_loudness_under_its_name() {
             labels.ensure(&param.display, &theme.font, &mut text);
         }
     }
-    for (caption, value) in master_meter_cells(&meter) {
-        labels.ensure_small(caption, &theme.font, &mut text);
-        labels.ensure(&value, &theme.font, &mut text);
+    let (small, regular, big) = master_strings(&meter);
+    for s in &small {
+        labels.ensure_small(s, &theme.font, &mut text);
     }
+    for s in &regular {
+        labels.ensure(s, &theme.font, &mut text);
+    }
+    labels.ensure_styled(&big, &theme.font, MASTER_BIG_STYLE, &mut text);
+    let master = MasterChrome {
+        deck: deck.clone(),
+        view: meter,
+        trace: history.trace(deck.graph),
+        momentary: history.momentary(deck.graph),
+        hover_measure: true,
+    };
     let mut scene = vello::Scene::new();
     fontelle_ui::render::draw_editor_window(
         &mut scene,
@@ -9986,7 +10047,7 @@ fn a_masters_window_shows_its_loudness_under_its_name() {
             view: &view,
             hover: None,
             active: None,
-            meter: Some((strip, meter)),
+            meter: Some(master),
         }),
         None,
         None,
@@ -9998,26 +10059,75 @@ fn a_masters_window_shows_its_loudness_under_its_name() {
         .expect("the shared renderer")
         .render(&scene, ew, eh, theme.palette.window)
         .expect("the scene must render");
-    dump_sized(&pixels, "master_meter", ew, eh);
+    dump_sized(&pixels, "master_deck", ew, eh);
 
-    assert!(strip.y >= l.name.bottom() && strip.bottom() <= l.headings[0].1.y);
-    // Every cell has its value drawn in its lower half: ink on the cell's
-    // ground, inside its border. Not "pixels of exactly the text colour" —
-    // macOS's CI runner shapes with another font whose antialiased strokes
-    // never land on it, and that check failed there with the value drawn.
     let at = |x: u32, y: u32| {
         let i = ((y * ew + x) * 4) as usize;
         Color(pixels[i..i + 4].try_into().expect("four bytes"))
     };
-    for cell in master_meter_rects(strip) {
+    // Ink in a rect: pixels unlike the colour at its centre-left edge.
+    let ink_in = |r: fontelle_ui::layout::Rect, ground: Color| {
         let mut ink = 0;
-        for y in (cell.y + cell.height / 2.0) as u32..cell.bottom() as u32 - 2 {
-            for x in cell.x as u32 + 2..cell.right() as u32 - 2 {
-                if !near(at(x, y), theme.palette.window) {
+        for y in r.y as u32..r.bottom() as u32 {
+            for x in r.x as u32..r.right() as u32 {
+                let c = at(x, y);
+                if c.0
+                    .iter()
+                    .zip(ground.0.iter())
+                    .any(|(a, b)| a.abs_diff(*b) > 24)
+                {
                     ink += 1;
                 }
             }
         }
-        assert!(ink > 20, "only {ink} pixels written in {cell:?}");
+        ink
+    };
+    // The trace is drawn in the graph's right half, where the chorus is.
+    let g = deck.graph;
+    let chorus = fontelle_ui::layout::Rect::new(
+        g.x + g.width * 0.6,
+        g.y + 4.0,
+        g.width * 0.35,
+        g.height - 8.0,
+    );
+    let mut accent = 0;
+    for y in chorus.y as u32..chorus.bottom() as u32 {
+        for x in chorus.x as u32..chorus.right() as u32 {
+            let c = at(x, y);
+            if c.0
+                .iter()
+                .zip(theme.palette.accent.0.iter())
+                .all(|(a, b)| a.abs_diff(*b) < 60)
+            {
+                accent += 1;
+            }
+        }
+    }
+    assert!(
+        accent > 200,
+        "the loudness line is lit: {accent} accent pixels"
+    );
+    // Every tile has its number written in it.
+    for tile in deck.tiles {
+        let lower =
+            fontelle_ui::layout::Rect::new(tile.x + 4.0, tile.y + 18.0, tile.width - 8.0, 18.0);
+        let ground = at(tile.right() as u32 - 6, tile.y as u32 + 20);
+        assert!(ink_in(lower, ground) > 20, "nothing written in {tile:?}");
+    }
+    // The button is a filled thing with a word on it.
+    let b = deck.measure;
+    let middle = at((b.x + 8.0) as u32, (b.y + b.height / 2.0) as u32);
+    assert!(
+        middle
+            .0
+            .iter()
+            .zip(theme.palette.window.0.iter())
+            .any(|(a, c)| a.abs_diff(*c) > 40),
+        "the button is filled: {middle:?}"
+    );
+    // Every card stands out from the window.
+    for (_, card) in &deck.cards {
+        let corner = at((card.x + 3.0) as u32, (card.y + card.height / 2.0) as u32);
+        assert!(!near(corner, theme.palette.window), "{card:?} is not drawn");
     }
 }

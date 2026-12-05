@@ -19,6 +19,182 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
+**2026-12-04 — the board's twelve (#51–#62), Stretch mode, left edges,
+the beta invite, the interface scale (not released).** Ty filed #51–#62 on
+the issue board (relayed by agent W), and asked in session for a one-time
+beta invitation, left-edge clip drags, and *"i just want the process of
+audio editing to feel much more intuitive currently it feels like i'm
+fighting the program."*
+
+- **#51** "Report an issue" on the start menu's footer, beside Support.
+- **#52** the property lane picks **one** note: a selected one under the
+  pointer, else the bar whose top is nearest; a vertical drag stays on it
+  (`tests/roll_lane_pick.rs`).
+- **#53** mp4 / mov / m4a / m4v import as audio clips: symphonia 0.6.1 with
+  `aac`, `alac`, `isomp4` (all MPL-2.0); `fontelle_types::import`.
+- **#54** an audio clip's Boost (gain) and Pan have *Automate* in their
+  right-click menu. The lane is aimed at `clip:<id>/gain` / `/pan`
+  (`ParamTarget::ClipGain`/`ClipPan`) and compiled onto the clip's
+  placement as `gain_curve` / `pan_curve`, which the player follows sample
+  by sample. The knob's value stands until a lane starts. **Open:** the
+  lane stays aimed at the original clip when it is split or duplicated, and
+  the clip panel's knob doesn't follow the lane live (#61 covers the
+  mixer, effect and instrument knobs).
+- **#55** Appearance → Interface scale, 75–200 % in 5 % steps, on top of
+  the display's own scale; live, saved (`interface_scale_percent`).
+- **#56** an audio clip's route list ends in *New track*.
+- **#57** a fade drawn on one selected clip applies to every selected clip.
+- **#58** *Type value…* on every knob's menu, in the knob's own units.
+- **#59** key changes, made like signature changes: the marker, the roll's
+  scale box, *Add a key change at bar N*; a flag (note colour) and pin on
+  the ruler, clicked to choose, dragged to move; *Remove the key change*.
+  `Project::key_changes`, `SetKeyChange` / `MoveKeyChange` (wire variants
+  at the end of the list). With nothing chosen the scale box shows and sets
+  the key **where the open clip starts** (`Session::governing_key_bar`), so
+  a clip after a change shades and fits to that key. **Open:** a clip that
+  straddles a change shades by its start; MIDI export writes no key events.
+- **#60** a third stretch mode. **Stretch** fills the block at the file's
+  own pitch through the WSOLA grains; **Resample** fills it and the pitch
+  follows. The toolbar chip cycles Off → Stretch → Resample. A drag no
+  longer forces Resample; it uses the chip's mode. Part two: a following
+  clip over a tempo change (a box change or a tempo lane) is read **by its
+  ticks**. The sequencer puts each tempo segment inside the clip on the
+  placement as `warp`, and the player maps position → file fraction through
+  it, with a Stretch clip's grain rate following the local speed. **Not
+  warped:** a repeating clip, or a cut that starts part-way into its cycle;
+  both keep the even read.
+- **Everything follows the tempo** (Ty: *"a full project, with audio clips
+  and midi clips, change the tempo and make sure everything lines up right
+  … similar to how fl just automatically restretches everything"*). An
+  **Off** clip now carries the tempo it was made at
+  (`AudioClipData::tempo`, `None` = the box tempo at its start). A box
+  tempo change pins every unpinned Off clip first, and the sequencer warps
+  it by the ratio, at its own pitch. So a take stays on the beat at any
+  tempo, whether the box changes or a tempo lane does, exactly as the notes
+  do. Repeating Off clips get one constant rate. `tests/tempo_follow.rs`
+  renders a song of notes plus an Off, a Stretch and a Resample click
+  track at 120, 90, 150 and under a tempo lane, and checks every click
+  lands within 12 ms of its beat, and that the notes' NoteOns land on the
+  beats exactly. **Grains read from their middle**
+  (`nodes.rs::grain_centre`). Pinned at a grain's front, a slowed click
+  landed up to 14 ms early. Pinned at the middle, the error is
+  a hop's worth at most and zero where the window is loudest.
+- **Loops follow a tempo that moves inside them** (Ty: *"looped clips
+  should handle [a tempo automation] fine how the user would expect it
+  to"*). A looping clip's pass was a fixed number of samples, measured at
+  its front, so under a lane the bars grew and the passes didn't. Now the
+  placement carries a beat clock (`AudioPlacement::beats`, from
+  `compile.rs::loop_clock`), and `repeat` and `phase` are in its units: a
+  pass is a bar however long the bar is. The player reads `position_at`
+  between samples and slows its grains by the clock's rate.
+  `tempo_follow.rs` loops each take one bar to four under the box and a
+  lane, and a cut through the loop too.
+- **Ignore tempo**, the fourth stretch mode (`ClipStretch::IgnoreTempo`,
+  the clip panel's Stretch row): at its recorded speed and pitch however
+  the tempo moves, its front on its bar — what Off was before today. The
+  toolbar chip is the edge drag's mode and stays at three. Undoing a tempo
+  change now takes away the pins it put on Off takes (`SetNumber::pinned`),
+  so the song really is what it was.
+- **Editor windows fit what they show** (Ty: *"the window that opens is
+  not sized correctly … with audio clips you don't see the filter section
+  at all"*). There were two faults. The audio clip window was a fixed
+  400×560, and now measures its rows (`audio_editor_content_height`). The
+  effect and instrument windows are one window each, pointed at whatever
+  opens next, and kept the first size. Now `editor_open_size` decides
+  every window's size and least size from what it shows, and
+  `fit_open_editors` refits an open window when that changes. It checks a
+  fingerprint first, so a pointer stream costs nothing. `tests/editor_fit.rs`
+  opens every knob-grid effect, the audio window, DisgustingBeat, the pad
+  and Flopsynth, and checks nothing is cut off (`Windowless::editor_overflow`).
+  Seen on `:99`: Reverb's 720×420 window grew to DisgustingBeat's 1180×760.
+- **#61** knobs under automation move as the song plays.
+- **#62** a seek during playback fades the old place out before the new one
+  comes in (`tests/declick.rs`).
+- **Left edges.** Parts and audio clips have a front grip. A part trimmed
+  in keeps the notes it passed at negative ticks (never played), and a
+  looping part rotates them. Stretch/Resample clips stretch from the front.
+  At a seam between adjacent clips, the side the pointer is on wins.
+- **Beta invite.** On the fifth *day* of use (not launch), with beta
+  updates off and not a Steam copy, one card asks once: *Turn on beta
+  updates* / *No thanks* (the default). It waits while the start menu is
+  up.
+- **The suite hung four hours** (`springy_lists`): two tests opening the
+  effect menu each scanned the machine's installed plugins and deadlocked
+  in the NVIDIA GL driver. The test rig now uses no plugin folders; a test
+  about installed plugins says `with_installed_plugins()`. On this 93 %-full
+  HDD, build with `-j 4`: sixteen linkers took the load to 178.
+
+**2026-11-13 (later) — the leveler is one gain per song, the Master has a
+window of its own, and lists spring (not released).** Ty: *"the master
+shouldnt be raising quiet intros and stuff ... raise the average of the song
+until the average loudness is right"*, *"im still not noticing springy
+scrolling in any menus ... it scrolls in like rigit steps and then doesnt
+spring when you go over"*, *"the master plugin needs a better visual design
+... some more interesting and immersive buttons and maybe some indicators
+and monitors"*.
+
+- **The leveler** (`fontelle_fx::master`). It no longer rides a 0.6 s window.
+  It sets **one gain** = target − the song's integrated loudness
+  (BS.1770-4: 400 ms blocks on a 100 ms hop, absolute and relative gates)
+  plus up to 3 dB of what the ceiling takes back (`MasterSong::loss_db`,
+  `MAX_LOSS_MAKEUP_DB`). It takes the song's loudness from the first of
+  these that holds: a measure held by an export's pass
+  (`Master::hold_song`), then the config's saved `song`, then what it has
+  heard while playing (`SongMeter`). `SongMeter` is two histograms of
+  blocks, before the gain and after the ceiling, held in the insert's
+  `MasterTap`, so a stop or a graph rebuild keeps them. It doesn't move
+  until 3 s has been heard, and then moves at 2 dB/s. Once measured, it
+  snaps to the gain and follows target changes at 12 dB/s. The reading is
+  cached once a hop because `reading()` runs every block, and it allocates
+  nothing.
+- **Export renders up to three times** (`Bounce::run`). First the whole song
+  at unity, measured (`MasterTap::set_measuring`). Then at the measured
+  gain. Then once more, only if that pass came out more than 0.3 LU short,
+  with the shortfall made up. The measure is then kept in each Master's
+  config as one undo (`keep_measures`, `RestoreInsertConfig`). **Trap:**
+  measuring the loss in a pass where the gain is still moving overstates it,
+  and the first try exported at −11.2 against −14. **Measure song**
+  (`Session::measure_song`, `StudioHost::begin_measure_song`) is the
+  measuring pass alone. It needs no saved project and runs as a background
+  job like an export. Adding a Master from the menu starts one, so the
+  first play is already at the song's gain. `ApplyPreset` keeps a Master's
+  `song`, as it keeps Analyze's study. `tests/master_leveling.rs`: a song
+  with a quiet intro exports to −14 ±1 integrated, with the intro's gap to
+  the body within 1.5 dB of the mix.
+- **The Master's window** (`canvas::master_meter`, `render::draw_master_deck`).
+  The four-cell strip is gone. In its place:
+  - a monitor deck: 30 s of short-term (lit) and momentary (faint) loudness
+    against a target band (`MasterHistory`, pushed at 10 Hz), with a big
+    short-term number;
+  - six tiles, each a number over a meter: Short-term, Song (integrated
+    out), Leveler (from the middle), Ceiling, Peak with a ceiling mark (it
+    turns warning-coloured on touching it), and Stereo correlation;
+  - a status line with a lamp that says in words how the gain is set
+    (measured, listening, off, measuring), and the **Measure song / Measure
+    again** button, which lights on hover;
+  - the knobs in a card per stage, two rows of nine as the signal meets
+    them.
+
+  `master_layout` returns an ordinary `InstrumentLayout`, so the knobs keep
+  their drags, automation and hover; `master_window_size` opens the window
+  to fit with no scrolling. Windowless `idle()` now polls jobs as the live
+  loop does. Without that, a measure started in a window test never landed.
+- **Springy lists** (`app.rs` `list_springs`). The rack and the browser's two
+  lists each scroll on a `SpringScroll` in points, as the pages do. A notch
+  glides 48 pt, a touchpad follows the fingers, and either one gives past an
+  end and springs back. The integer `*_scroll` the rest of the window reads
+  is the spring's destination. A coast that stops between rows glides to
+  the nearest whole row rather than snapping. `browser::rows` and
+  `rack_layout_at` place rows at any position, partly-seen rows included,
+  clipped by the renderer. A touchpad used to round its fraction of a notch
+  to nothing, which was the "rigid steps".
+- **Springy menus.** Menus did glide, but the spring was clamped before it
+  was drawn, and rows only appeared once whole, so they popped in. Now
+  `ContextMenu::set_give` moves the rows past an end, rows partly in sight
+  are kept and clipped to `room()` (and only clicked inside it), and a
+  touchpad over a menu drives its spring. A menu that fits doesn't give.
+  `tests/springy_lists.rs`.
+
 **2026-11-13 — After 0.35.0: platform parity, Master's readout, hearing
 presets without clicking (not released).** Ty: *"of course it should work
 for all platforms we always should ensure parity"*, *"loudness readout on

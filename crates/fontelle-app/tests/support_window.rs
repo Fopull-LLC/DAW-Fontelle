@@ -444,3 +444,23 @@ fn support_fontelle_in_the_footer_opens_the_support_page() {
         "a link does not close the menu"
     );
 }
+
+/// Board report #51: the start menu's footer reaches the report form.
+#[test]
+fn report_an_issue_in_the_footer_opens_the_report_form() {
+    let (mut w, links) = studio(a_session());
+    w.open_welcome();
+    let l = w.welcome_layout().expect("the start menu");
+    let (x, y) = centre(l.report_link);
+    w.click_studio(x, y);
+    assert_eq!(
+        links.lock().unwrap().as_slice(),
+        [
+            "https://fopull.com/roadmap/fontelle/report?utm_source=fontelle-app&utm_medium=start-menu-footer"
+        ]
+    );
+    assert!(
+        w.welcome_layout().is_some(),
+        "a link does not close the menu"
+    );
+}

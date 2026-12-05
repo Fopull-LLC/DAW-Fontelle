@@ -38,6 +38,11 @@ pub const REPOSITORY_LABEL: &str = "Source on GitHub";
 pub const LOGS_LABEL: &str = "Logs folder";
 /// The footer's support link (Ty, 2026-11-12).
 pub const SUPPORT_LINK_LABEL: &str = "Support Fontelle";
+
+/// The footer's report link (board report #51, Ty, 2026-12-03: *"this link
+/// (https://fopull.com/roadmap/fontelle/report) add to home page next to
+/// support and other links"*).
+pub const REPORT_LINK_LABEL: &str = "Report an issue";
 pub const NEW_PROJECT_LABEL: &str = "New project";
 pub const OPEN_PROJECT_LABEL: &str = "Open a project\u{2026}";
 /// The third way in: somebody else's song, by the code they gave you
@@ -80,6 +85,7 @@ const WHATS_NEW_WIDTH: f32 = 76.0;
 const REPOSITORY_WIDTH: f32 = 120.0;
 const LOGS_WIDTH: f32 = 80.0;
 const SUPPORT_LINK_WIDTH: f32 = 112.0;
+const REPORT_LINK_WIDTH: f32 = 104.0;
 /// The room the company's line takes at the left of the footer: a link
 /// that would start inside it is not placed.
 const FOOTER_TEXT_ROOM: f32 = 230.0;
@@ -141,6 +147,9 @@ pub struct WelcomeLayout {
     /// *Support Fontelle*, left of the logs — empty when the card is too
     /// narrow for it beside the company's line.
     pub support_link: Rect,
+    /// *Report an issue*, left of *Support Fontelle* — empty, likewise,
+    /// when there is no room for it.
+    pub report_link: Rect,
     /// The `?` in the top right corner: the keyboard shortcuts page.
     pub help: Rect,
     /// The gear beside it: the settings page. Ty: *"please also make the
@@ -215,6 +224,12 @@ pub fn welcome_layout(
     let support_x = logs.x - LINK_GAP - SUPPORT_LINK_WIDTH;
     let support_link = if support_x >= footer.x + FOOTER_TEXT_ROOM {
         Rect::new(support_x, footer.y, SUPPORT_LINK_WIDTH, row)
+    } else {
+        Rect::new(logs.x, footer.y, 0.0, 0.0)
+    };
+    let report_x = support_link.x - LINK_GAP - REPORT_LINK_WIDTH;
+    let report_link = if !support_link.is_empty() && report_x >= footer.x + FOOTER_TEXT_ROOM {
+        Rect::new(report_x, footer.y, REPORT_LINK_WIDTH, row)
     } else {
         Rect::new(logs.x, footer.y, 0.0, 0.0)
     };
@@ -358,6 +373,7 @@ pub fn welcome_layout(
         repository,
         logs,
         support_link,
+        report_link,
         help,
         settings,
         learn: Rect::ZERO,
@@ -673,6 +689,8 @@ pub enum WelcomeHit {
     Logs,
     /// *Support Fontelle* in the footer: the support page.
     SupportFontelle,
+    /// *Report an issue* in the footer: the board's report form.
+    ReportIssue,
     /// The `?`: the keyboard shortcuts page.
     Help,
     /// The gear: the settings page.
@@ -756,6 +774,9 @@ pub fn welcome_hit(layout: &WelcomeLayout, x: f32, y: f32) -> Option<WelcomeHit>
     }
     if layout.logs.contains(x, y) {
         return Some(WelcomeHit::Logs);
+    }
+    if layout.report_link.contains(x, y) {
+        return Some(WelcomeHit::ReportIssue);
     }
     if layout.support_link.contains(x, y) {
         return Some(WelcomeHit::SupportFontelle);

@@ -804,6 +804,22 @@ pub fn audio_editor_layout(body: Rect, metrics: &Metrics, rows: usize) -> AudioE
     }
 }
 
+/// How tall the editor's insides are at `width` points across — the
+/// waveform, every row and every knob, and the padding under the last —
+/// for sizing its window to show all of it (Ty, 2026-12-04: *"with audio
+/// clips you don't see the filter section at all ppl might not even realize
+/// it's there"*).
+pub fn audio_editor_content_height(width: f32, metrics: &Metrics, rows: usize) -> f32 {
+    let body = Rect::new(0.0, 0.0, width, 100_000.0);
+    let laid = audio_editor_layout(body, metrics, rows);
+    let bottom = laid
+        .rows
+        .iter()
+        .map(|(_, r)| r.bottom())
+        .fold(laid.waveform.bottom(), f32::max);
+    bottom + metrics.panel_padding
+}
+
 /// The knob's own circle inside a knob `cell` — a square near the top, with the
 /// label and value drawn under it. A knob you cannot read is a knob you cannot
 /// set, so it takes the width it can and leaves two lines of text below.

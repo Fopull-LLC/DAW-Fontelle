@@ -308,3 +308,25 @@ fn a_slide_in_a_loop_is_cut_at_the_loop_point() {
         "one period each, in both passes"
     );
 }
+
+/// The **front** is a boundary too, now that a part's left edge trims (Ty,
+/// 2026-12-04: *"make it so you can do the same from the left as well"*).
+/// Trimmed in, a part keeps the notes its edge passed — at ticks before
+/// the clip's own zero — and plays none of them, the way a note past the
+/// end is kept and not played; dragged back out, they sound again.
+#[test]
+fn a_note_before_a_clips_front_does_not_sound() {
+    let timeline = compile_clip(
+        PPQN * 4,
+        vec![a_note(-PPQN, PPQN / 2, 60), a_note(PPQN, PPQN / 2, 72)],
+    );
+    assert_eq!(ons(&timeline), vec![PPQN], "only the note inside the clip");
+}
+
+/// A note the edge cut through started before the front: it is not heard
+/// halfway through, which would be a note with no attack.
+#[test]
+fn a_note_crossing_a_clips_front_does_not_sound() {
+    let timeline = compile_clip(PPQN * 4, vec![a_note(-PPQN / 2, PPQN, 60)]);
+    assert!(ons(&timeline).is_empty(), "{:?}", ons(&timeline));
+}

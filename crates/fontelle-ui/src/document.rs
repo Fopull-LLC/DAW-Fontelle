@@ -646,7 +646,7 @@ pub struct AudioPreview {
     /// is *not known* (a clip whose rate is not on it yet), and the canvas
     /// then fills the block — §15.3's "draw what exists", never a blank.
     pub natural_length: Tick,
-    /// Whether the clip follows its block (`ClipStretch::Resample`) rather
+    /// Whether the clip follows its block (`Stretch` or `Resample`) rather
     /// than its file. Carried so the canvas can draw the file filling each
     /// pass, and so an edge drag knows whether the switch it is under would
     /// change anything.
@@ -1952,6 +1952,13 @@ pub trait StudioHost: DocumentHost {
         JobPoll::Idle
     }
 
+    /// Measures the whole song for its leveling Masters beside the window
+    /// — a job [`poll_job`](Self::poll_job) reports on — and keeps each
+    /// Master's measure, so playing starts at the gain the song wants.
+    fn begin_measure_song(&mut self) -> Result<String, String> {
+        Err("nothing to measure here".to_string())
+    }
+
     /// One turn of a shared song (`docs/collab-plan.md`), if one is open:
     /// this studio's edits go out and everybody else's come in. Called once a
     /// pass, beside [`poll_job`](Self::poll_job); `true` while a song is
@@ -3102,6 +3109,41 @@ pub trait StudioHost: DocumentHost {
         None
     }
 
+    /// What an automated control is at `tick` in the song — where its knob
+    /// sits, 0 to 1, and its read-out — or `None` when nothing automates it
+    /// there (board report #61: the knob turns with its lane as the song
+    /// plays).
+    fn automated_param(
+        &self,
+        _address: &fontelle_types::ParamAddress,
+        _tick: fontelle_types::Tick,
+    ) -> Option<(f32, String)> {
+        None
+    }
+
+    /// Mixer strip `strip`'s level in dB and pan as automated at `tick`, each
+    /// `None` when no lane holds it there.
+    fn automated_mixer(
+        &self,
+        _strip: usize,
+        _tick: fontelle_types::Tick,
+    ) -> (Option<f32>, Option<f32>) {
+        (None, None)
+    }
+
+    /// The same for a knob on an effect insert (board report #58): `param`
+    /// is the knob's address or the effect's own id for it, and the answer
+    /// is where along its travel the typed value sits.
+    fn insert_param_from_text(
+        &self,
+        _strip: usize,
+        _slot: usize,
+        _param: &str,
+        _text: &str,
+    ) -> Option<f32> {
+        None
+    }
+
     /// Puts an effect of `kind` on the end of the selected instrument's own
     /// chain. Refused, quietly, when the chain is full.
     fn add_patch_effect(&mut self, _kind: fontelle_types::EffectKind) {}
@@ -3135,13 +3177,36 @@ pub trait StudioHost: DocumentHost {
     /// Switches it. Undoable like every other edit to the document.
     fn set_key_style(&mut self, _style: crate::canvas::KeyStyle) {}
 
-    /// The song's key — a root and a scale — or `None`. Saved with the song;
+    /// The key the roll is in — a root and a scale — or `None`: the song's
+    /// key where the open clip starts, which is the song's own key unless a
+    /// key change comes before it (board report #59). Saved with the song;
     /// what the roll dims rows against and fits notes to.
     fn song_key(&self) -> Option<fontelle_types::KeyScale> {
         None
     }
 
-    /// Sets the song's key, or clears it, and gives each of `fitted` its new
+    /// The key the song is in at bar `bar` (from 0).
+    fn key_at_bar(&self, _bar: u32) -> Option<fontelle_types::KeyScale> {
+        None
+    }
+
+    /// Where the key changes, in bar order (board report #59).
+    fn key_changes(&self) -> Vec<fontelle_types::KeyChange> {
+        Vec::new()
+    }
+
+    /// Puts a key change at `bar` (from 0) — `None` for *no key from here* —
+    /// replacing one already there. One undo. Bar 0 is the song's own key.
+    fn put_key_change(&mut self, _bar: u32, _key: Option<fontelle_types::KeyScale>) {}
+
+    /// Takes the key change at `bar` away. One undo.
+    fn remove_key_change(&mut self, _bar: u32) {}
+
+    /// Moves the key change at bar `from` to bar `to`. One undo.
+    fn move_key_change(&mut self, _from: u32, _to: u32) {}
+
+    /// Sets the key where the open clip is (the song's own, or the key
+    /// change it is under), or clears it, and gives each of `fitted` its new
     /// key — **one** undo for both, since choosing a scale and seeing the
     /// notes move onto it is one thing somebody did. `fitted` is the open
     /// clip's notes, worked out by the window (it knows the selection).
@@ -3351,6 +3416,12 @@ pub trait StudioHost: DocumentHost {
     /// is opened it has something to show — and every time after that it costs
     /// nothing.
     fn scan_plugins_once(&mut self) {}
+    /// How much larger than the display's own scale the window draws
+    /// (board report #55) — the settings' Interface scale. One for a host
+    /// with no settings.
+    fn interface_scale(&self) -> f32 {
+        1.0
+    }
 
     /// Takes one off.
     fn remove_insert(&mut self, _strip: usize, _slot: usize) {}

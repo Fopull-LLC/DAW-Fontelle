@@ -48,6 +48,8 @@ pub fn whats_new_url(version: &str, medium: &str) -> String {
 /// The query before the fragment: after it, the browser never sends it.
 pub const INSTALL_PING_URL: &str =
     "https://fopull.com/privacy?utm_source=fontelle-app&utm_medium=start-menu#install-ping";
+/// The board's report form from the start menu's footer (board report #51).
+pub const REPORT_URL_FOOTER: &str = "https://fopull.com/roadmap/fontelle/report?utm_source=fontelle-app&utm_medium=start-menu-footer";
 /// The board's report form; `kind` says which.
 pub const REPORT_URL: &str = "https://fopull.com/roadmap/fontelle/report";
 /// What a report's address ends with: it is pressed in the guide.

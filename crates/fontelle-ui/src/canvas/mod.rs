@@ -51,11 +51,12 @@ mod welcome;
 pub use audio_clip::{ANALYZE_CLIP, audio_analyze_button};
 pub use audio_clip::{
     AUDIO_ROWS, AudioControl, AudioEditorLayout, AudioField, MASTER_ROUTE, MAX_CLIP_PITCH,
-    MIN_CLIP_PITCH, audio_editor_hit, audio_editor_layout, audio_knob_rect, audio_row_choices,
-    audio_row_chosen, audio_row_control, audio_row_control_rect, audio_row_fraction,
-    audio_row_is_on, audio_row_label, audio_row_neutral, audio_row_tip, audio_row_value,
-    audio_row_value_at, audio_slider_at, audio_slider_x_of, choose_audio_route, choose_audio_row,
-    copy_audio_field, nudge_audio_row, nudge_route, set_audio_row_fraction, toggle_audio_row,
+    MIN_CLIP_PITCH, audio_editor_content_height, audio_editor_hit, audio_editor_layout,
+    audio_knob_rect, audio_row_choices, audio_row_chosen, audio_row_control,
+    audio_row_control_rect, audio_row_fraction, audio_row_is_on, audio_row_label,
+    audio_row_neutral, audio_row_tip, audio_row_value, audio_row_value_at, audio_slider_at,
+    audio_slider_x_of, choose_audio_route, choose_audio_row, copy_audio_field, nudge_audio_row,
+    nudge_route, set_audio_row_fraction, toggle_audio_row,
 };
 pub use automation::{
     AutomationBlock, CURVE_SHAPES, automation_block, automation_polyline, block_tick_at,
@@ -251,7 +252,10 @@ pub use lyrics::{
     line_text, neighbour, singer_menu_rows, terms_menu_rows, terms_menu_rows_with,
 };
 pub use master_meter::{
-    MASTER_METER_HEIGHT, MasterMeterView, master_meter_cells, master_meter_rects, master_meter_room,
+    MASTER_AXIS_LUFS, MASTER_BIG_STYLE, MASTER_GRAPH_FLOOR_LUFS, MASTER_HISTORY_LEN,
+    MasterDeckLayout, MasterHistory, MasterMeterView, MasterTile, MeterBar, master_axis_label,
+    master_big, master_hit, master_layout, master_lufs_y, master_measure_caption, master_status,
+    master_strings, master_target_label, master_tiles, master_window_size,
 };
 pub use meter_view::{MeterView, grid_step};
 pub use mixer::{
@@ -357,7 +361,8 @@ pub use timeline::{
     timeline_zoom_y, visible_lanes, y_to_lane,
 };
 pub use timeline::{
-    MeterPin, clip_meter_lines, meter_flags, meter_pins, timeline_bar_numbers, timeline_grid_lines,
+    MeterPin, clip_meter_lines, key_flags, key_pins, meter_flags, meter_pins, stretch_caption,
+    timeline_bar_numbers, timeline_grid_lines,
 };
 pub use tools::{
     TOOL_MENU, ToolAction, ToolControl, ToolKind, ToolMenuItem, ToolPress, ToolRow, Tools,
@@ -390,7 +395,7 @@ pub use voicebank_page::{
 pub use welcome::{
     FOOTER_TEXT, JOIN_LABEL, LEARN_BUTTON, LEARN_DISMISS, LEARN_OFFER, LEARN_TAKE, LOGS_LABEL,
     NEW_PROJECT_LABEL, NOTHING_RECENT, OPEN_PROJECT_LABEL, PING_LINE_LEAD, PING_LINE_LINK,
-    RECENT_HEADING, REPOSITORY_LABEL, REPOSITORY_URL, RecentRow, RestartMoment,
+    RECENT_HEADING, REPORT_LINK_LABEL, REPOSITORY_LABEL, REPOSITORY_URL, RecentRow, RestartMoment,
     SUPPORT_LINE_LAUNCH, SUPPORT_LINE_LEAD, SUPPORT_LINE_LINK, SUPPORT_LINE_SPACING_DAYS,
     SUPPORT_LINE_TEXT, SUPPORT_LINK_LABEL, StartLine, TITLE_HEIGHT, WEBSITE_LABEL, WEBSITE_URL,
     WHATS_NEW_LABEL, WelcomeCredit, WelcomeHit, WelcomeLayout, support_after_update_due,

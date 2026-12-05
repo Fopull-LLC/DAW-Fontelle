@@ -178,6 +178,27 @@ pub struct Settings {
     /// is something a person asks to test, never something they are handed.
     #[serde(default)]
     pub beta_updates: bool,
+    /// On how many different days the studio has been opened, counted until
+    /// the beta invitation has been answered and not after (Ty, 2026-12-04:
+    /// *"show a one time popup … to ppl who have come back to the program
+    /// multiple times"*). Days, not launches: five launches in one afternoon
+    /// is not someone who keeps coming back. Never leaves this file.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub use_days: u32,
+    /// The last day counted in `use_days`, in days since 1970 (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_use_day: Option<u32>,
+    /// Whether the beta invitation has been answered, either way: it is
+    /// asked once and never again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beta_invite_said: bool,
+    /// How much larger the whole window draws than the display's own scale
+    /// says, 0.75 to 2.0 (board report #55: *"interface scale slider in
+    /// appearance settings"*). On top of the display's scale, never instead.
+    /// In whole percent, as the slider steps it — see
+    /// [`interface_scale`](Self::interface_scale).
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub interface_scale_percent: u16,
     /// Whether the first-run offer to install an extension has been answered
     /// — either way, so it is shown once and then not again
     /// (`docs/vst-plan.md` §4.2).
@@ -393,6 +414,14 @@ fn is_hundred(percent: &u16) -> bool {
     *percent == 100
 }
 
+/// On how many different days somebody has opened the studio before they
+/// are invited to the beta: about a week of real use, not a first look.
+pub const BETA_INVITE_DAYS: u32 = 5;
+
+/// The interface scale's range and step — see [`Settings::interface_scale`].
+pub const INTERFACE_SCALE_RANGE: (f32, f32) = (0.75, 2.0);
+pub const INTERFACE_SCALE_STEP: f32 = 0.05;
+
 /// Today, in days since 1970 (UTC) — what `support_line_day` is counted in.
 pub fn today() -> u32 {
     std::time::SystemTime::now()
@@ -424,6 +453,10 @@ impl Default for Settings {
             recent_projects: Vec::new(),
             check_for_updates: true,
             beta_updates: false,
+            use_days: 0,
+            last_use_day: None,
+            beta_invite_said: false,
+            interface_scale_percent: 100,
             extensions_offered: false,
             flopsynth_scale_percent: 100,
             notepad_theme: None,
@@ -463,6 +496,32 @@ impl Settings {
         if !self.support_line_said {
             self.launches = self.launches.saturating_add(1);
         }
+    }
+
+    /// One more day of use, if `day` is not the one counted last — and only
+    /// while the beta invitation is still to be asked. Says whether anything
+    /// changed, so the file is written only then.
+    pub fn count_use_day(&mut self, day: u32) -> bool {
+        if self.beta_invite_said || self.beta_updates || self.last_use_day == Some(day) {
+            return false;
+        }
+        self.last_use_day = Some(day);
+        self.use_days = self.use_days.saturating_add(1);
+        true
+    }
+
+    /// The interface scale as a multiple — 1.25 for 125 % — held inside
+    /// [`INTERFACE_SCALE_RANGE`] whatever the file says.
+    pub fn interface_scale(&self) -> f32 {
+        let (low, high) = INTERFACE_SCALE_RANGE;
+        (f32::from(self.interface_scale_percent) / 100.0).clamp(low, high)
+    }
+
+    /// Whether the beta invitation is due: someone who has come back on
+    /// [`BETA_INVITE_DAYS`] different days, is not on the beta already, and
+    /// has not been asked.
+    pub fn beta_invite_due(&self) -> bool {
+        !self.beta_updates && !self.beta_invite_said && self.use_days >= BETA_INVITE_DAYS
     }
 
     /// Writes down that `current` is the version running, and says whether
@@ -843,6 +902,9 @@ pub enum SettingRow {
     /// How round the corners are, 0 to 12 px. A slider; changing a built-in
     /// look saves a copy of it.
     CornerRounding,
+    /// How large the whole window draws, on top of the display's own scale
+    /// (board report #55). A slider; the settings file's, not the theme's.
+    InterfaceScale,
     /// A picture behind one panel, carried inside the theme. A button:
     /// choose one, or take it off.
     Backdrop(fontelle_ui::theme::BackdropPanel),
@@ -905,7 +967,7 @@ pub const PICTURE_SIZE_RANGE: (f32, f32) = (0.1, 3.0);
 /// and adding one is a variant, a `label`, a `value` and a `nudge`, with
 /// nothing in `fontelle-ui` to change: the window draws names and values and
 /// knows what none of them mean.
-pub const SETTING_ROWS: [SettingRow; 63] = [
+pub const SETTING_ROWS: [SettingRow; 64] = [
     // First: if the studio does not sound right, nothing under it matters.
     SettingRow::Heading("Audio output"),
     SettingRow::AudioBackend,
@@ -956,6 +1018,8 @@ pub const SETTING_ROWS: [SettingRow; 63] = [
     // How the window looks (`themes.rs`): the theme, its two easy knobs, its
     // pictures, and the way in and out for a `.fontelletheme` file.
     SettingRow::Heading("Appearance"),
+    // First under the heading: it is about everything, not about the look.
+    SettingRow::InterfaceScale,
     SettingRow::Theme,
     // Under the look it edits.
     SettingRow::EditTheme,
@@ -1201,6 +1265,7 @@ impl SettingRow {
             Self::NewSongRouting => "New songs start as",
             Self::Theme => "Theme",
             Self::CornerRounding => "Corner rounding",
+            Self::InterfaceScale => "Interface scale",
             Self::Backdrop(panel) => match panel {
                 fontelle_ui::theme::BackdropPanel::Window => "Window picture",
                 fontelle_ui::theme::BackdropPanel::Transport => "Transport picture",
@@ -1386,6 +1451,7 @@ impl SettingRow {
                 .theme_name
                 .clone()
                 .unwrap_or_else(|| fontelle_ui::Theme::dark_default().name),
+            Self::InterfaceScale => format!("{}%", (settings.interface_scale() * 100.0).round()),
             Self::CornerRounding => format!(
                 "{} px",
                 fontelle_ui::Theme::dark_default().metrics.corner_radius
@@ -1537,6 +1603,7 @@ impl SettingRow {
             Self::NewSongRouting => "Asked the first time you make a song, unless chosen here",
             Self::Theme => "The look of the whole window \u{2014} yours are in the themes folder",
             Self::CornerRounding => "Square and rigid, or soft and round",
+            Self::InterfaceScale => "Larger or smaller than your display\u{2019}s own scale",
             Self::Backdrop(_) => "A PNG or JPEG behind the panel, kept inside the theme",
             Self::PictureStrength => "How strongly the pictures show through",
             Self::PanelSeeThrough => "Let the window's picture show through the panels",
@@ -1617,6 +1684,7 @@ impl SettingRow {
             | Self::NewSongRouting
             | Self::Theme
             | Self::CornerRounding
+            | Self::InterfaceScale
             | Self::Backdrop(_)
             | Self::PictureStrength
             | Self::PanelSeeThrough
@@ -1722,9 +1790,10 @@ impl SettingRow {
             | Self::SongRouting
             | Self::NewSongRouting
             | Self::Theme => SettingControlKind::Choice,
-            Self::CornerRounding | Self::PictureStrength | Self::PanelSeeThrough => {
-                SettingControlKind::Slider
-            }
+            Self::CornerRounding
+            | Self::InterfaceScale
+            | Self::PictureStrength
+            | Self::PanelSeeThrough => SettingControlKind::Slider,
             Self::Backdrop(_) | Self::ImportTheme | Self::SaveTheme | Self::EditTheme => {
                 SettingControlKind::Button
             }

@@ -45,23 +45,55 @@ pub fn with_stretch(
         return out;
     }
     out.stretch = stretch;
+    // Between the two modes at the file's own rate nothing is frozen: the
+    // sound is a plain read either way, and what changes is only whether a
+    // tempo change from here moves it.
+    if stretch.at_own_speed() && data.stretch.at_own_speed() {
+        out.tempo = (stretch == ClipStretch::Off).then(|| tempo.tempo_at(clip.start));
+        return out;
+    }
+    // At its own speed from here, at the tempo it is heard at now: the sound
+    // stays where it was, and the clip follows the song's tempo from this
+    // one (`AudioClipData::tempo`).
+    if stretch == ClipStretch::Off {
+        out.tempo = Some(tempo.tempo_at(clip.start));
+    }
     match stretch {
         ClipStretch::Resample => {
             out.speed = 1.0;
             out.pitch_semitones = 0.0;
         }
-        ClipStretch::Off => {
-            let pass = clip.loop_length.filter(|p| *p > 0).unwrap_or(clip.length);
-            let pass_samples =
-                tempo.tick_to_sample(clip.start + pass) - tempo.tick_to_sample(clip.start);
-            let pass_seconds = pass_samples as f64 / tempo.sample_rate_hz().max(1.0);
-            let file_seconds = data.seconds();
-            if pass_seconds <= 0.0 || file_seconds <= 0.0 {
-                return out;
+        // Following the block, at the file's own pitch (board report #60).
+        // The speed is the block's to decide. A pitch moved on purpose — an
+        // `Off` clip whose pitch and speed disagree — is kept, since here a
+        // pitch is a pitch; a varispeed is not a pitch anybody chose, so a
+        // `Resample` clip, or a frozen one whose pitch and speed agree, comes
+        // to `Stretch` at the file's own pitch, which is what was asked for.
+        ClipStretch::Stretch => {
+            out.speed = 1.0;
+            if data.stretch == ClipStretch::Resample || !data.shifts_pitch() {
+                out.pitch_semitones = 0.0;
             }
+        }
+        ClipStretch::Off if data.stretch == ClipStretch::Stretch => {
+            // The rate the block was filled at becomes the clip's speed and
+            // the pitch stays what it was: the same sound, now a window.
+            if let Some(rate) = fill_rate(data, clip, tempo) {
+                out.speed = (rate * data.time_rate()).clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED);
+            }
+        }
+        ClipStretch::IgnoreTempo if data.stretch == ClipStretch::Stretch => {
+            if let Some(rate) = fill_rate(data, clip, tempo) {
+                out.speed = (rate * data.time_rate()).clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED);
+            }
+        }
+        ClipStretch::Off | ClipStretch::IgnoreTempo => {
+            let Some(fill) = fill_rate(data, clip, tempo) else {
+                return out;
+            };
             // How fast the file was being read to fill the pass, with the
             // varispeed offset it carried on top.
-            let rate = (file_seconds / pass_seconds) * data.time_rate();
+            let rate = fill * data.time_rate();
             let rate = rate.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED);
             // Written in semitones first and the speed derived from *that*,
             // so the two agree to the last bit and the player sees a plain
@@ -72,6 +104,17 @@ pub fn with_stretch(
         }
     }
     out
+}
+
+/// How fast a following clip reads its file to fill one pass of its block,
+/// as a multiple of the file's own rate; `None` when the file or the block
+/// has no length to say.
+fn fill_rate(data: &AudioClipData, clip: &Clip, tempo: &TempoMap) -> Option<f64> {
+    let pass = clip.loop_length.filter(|p| *p > 0).unwrap_or(clip.length);
+    let pass_samples = tempo.tick_to_sample(clip.start + pass) - tempo.tick_to_sample(clip.start);
+    let pass_seconds = pass_samples as f64 / tempo.sample_rate_hz().max(1.0);
+    let file_seconds = data.seconds();
+    (pass_seconds > 0.0 && file_seconds > 0.0).then(|| file_seconds / pass_seconds)
 }
 
 #[cfg(test)]

@@ -561,10 +561,12 @@ pub(crate) fn rows(area: Rect, metrics: &Metrics, count: usize, scroll: f32) -> 
     if visible == 0 {
         return Vec::new();
     }
-    let at = scroll.max(0.0).min(count.saturating_sub(1) as f32);
-    let first = at.floor() as usize;
-    let fraction = at - first as f32;
-    let peek = usize::from(fraction > 0.0);
+    // Any place, a fraction of a row included, and a little past either
+    // end while the list gives under a wheel or a touchpad (Ty,
+    // 2026-11-13: *"it scrolls in like rigit steps and then doesnt spring
+    // when you go over"*). Each row is where `scroll` puts it; a row only
+    // partly inside is kept, and the renderer clips it to the list.
+    let at = scroll.clamp(-(visible as f32), count as f32);
     // A list longer than its room gives its bar a strip down the right edge
     // (see `RowScrollbar`), so no name runs under the thumb.
     let width = if count > visible {
@@ -572,20 +574,21 @@ pub(crate) fn rows(area: Rect, metrics: &Metrics, count: usize, scroll: f32) -> 
     } else {
         area.width
     };
+    let first = at.floor().max(0.0) as usize;
     (first..count)
-        .take(visible + peek)
-        .enumerate()
-        .map(|(slot, index)| {
+        .map(|index| {
             (
                 index,
                 Rect::new(
                     area.x,
-                    area.y + (slot as f32 - fraction) * metrics.row_height,
+                    area.y + (index as f32 - at) * metrics.row_height,
                     width,
                     metrics.row_height,
                 ),
             )
         })
+        .take_while(|(_, r)| r.y < area.bottom() - 0.01)
+        .filter(|(_, r)| r.bottom() > area.y + 0.01)
         .collect()
 }
 

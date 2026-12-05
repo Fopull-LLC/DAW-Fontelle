@@ -82,7 +82,27 @@ struct Bounce {
     /// total`, zero while there is nothing to wait for.
     vocals: Option<crate::vocal::VocalRenderPrep>,
     singing: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The leveling Masters in the graph, by insert: with any, the song is
+    /// rendered twice — once to measure it, once at the one gain that
+    /// measure sets (Ty, 2026-11-13: *"raise the average of the song until
+    /// the average loudness is right"*). Each tap holds its measure after.
+    masters: Vec<MasterInsert>,
+    /// Only the measuring pass: no file.
+    measure_only: bool,
 }
+
+/// One leveling Master insert in a render: where it is, its tap, and the
+/// loudness it aims at.
+#[derive(Clone)]
+struct MasterInsert {
+    key: (MixerTrackId, usize),
+    tap: std::sync::Arc<fontelle_engine::MasterTap>,
+    target: f32,
+}
+
+/// How far from its target a levelled render may come out before the
+/// ceiling's take-back is made up and it is rendered once more, in LU.
+const LEVEL_TOLERANCE_LU: f32 = 0.3;
 
 /// Where a bounce's file ends.
 enum BounceEnd {
@@ -101,6 +121,10 @@ const GRAPHICS_TURN_ON: &str = "Turn on and restart";
 /// on with it as it is.
 const SESSION_SAVE: &str = "Save";
 const SESSION_KEEP_WORKING: &str = "Keep working";
+/// The beta invitation's two answers; the second is what Enter and Escape
+/// both press.
+const BETA_INVITE_YES: &str = "Turn on beta updates";
+const BETA_INVITE_NO: &str = "No thanks";
 /// The host's card when somebody asks to join (*Ask before letting people
 /// in*), in the order the card draws them: the last, Turn away, is what
 /// Escape answers — the one that lets nobody in.
@@ -122,9 +146,23 @@ enum AfterBounce {
     },
     /// A vocal track's render: a freeze, or a selection onto its row.
     Vocal(vocal_files::VocalAfter),
+    /// The song measured for its Masters: keep the measures.
+    Measure,
 }
 
 impl Bounce {
+    /// How many times it may render the song: a measure is two passes, a
+    /// levelled export up to three (see `run`).
+    fn passes(&self) -> i64 {
+        if self.masters.is_empty() {
+            1
+        } else if self.measure_only {
+            2
+        } else {
+            3
+        }
+    }
+
     /// Renders and writes the file, telling `progress` the frames done.
     /// Returns how many samples clipped.
     fn run(mut self, progress: &mut dyn FnMut(i64)) -> Result<usize, String> {
@@ -139,12 +177,99 @@ impl Bounce {
                 );
             })?;
         }
-        let rendered = crate::render_offline_reporting(
-            &self.timeline,
-            &mut self.graph,
-            self.render_to,
-            progress,
-        );
+        // Leveling (Ty, 2026-11-13: *"raise the average of the song until
+        // the average loudness is right"*): first the whole song through
+        // at unity, measured as it is; then at the one gain that puts its
+        // average on the target; and when the ceiling took enough of that
+        // gain back to leave it short, once more with the shortfall made up
+        // (up to `MAX_LOSS_MAKEUP_DB`). Each tap holds its final measure.
+        let mut done = 0;
+        let mut kept = None;
+        if !self.masters.is_empty() {
+            for master in &self.masters {
+                master.tap.set_measuring(true);
+            }
+            crate::render_offline_reporting(
+                &self.timeline,
+                &mut self.graph,
+                self.render_to,
+                progress,
+            );
+            done += self.render_to;
+            let mut any = false;
+            for master in &self.masters {
+                master.tap.set_measuring(false);
+                let song = master.tap.song().map(|song| fontelle_types::MasterSong {
+                    lufs: song.lufs,
+                    loss_db: 0.0,
+                });
+                any |= song.is_some();
+                master.tap.hold_song(song);
+            }
+            if any {
+                for master in &self.masters {
+                    master.tap.song_meter().clear();
+                }
+                self.graph.reset();
+                let at = done;
+                let rendered = crate::render_offline_reporting(
+                    &self.timeline,
+                    &mut self.graph,
+                    self.render_to,
+                    &mut |frames| progress(at + frames),
+                );
+                done += self.render_to;
+                let mut short = false;
+                for master in &self.masters {
+                    let (Some(song), Some(out)) = (
+                        master.tap.held_song(),
+                        master.tap.song_meter().output_integrated(),
+                    ) else {
+                        continue;
+                    };
+                    // What came out, at the gain it was given.
+                    let gain = master.target - song.lufs;
+                    let shortfall = master.target - (out + gain);
+                    if shortfall > LEVEL_TOLERANCE_LU {
+                        short = true;
+                        master.tap.hold_song(Some(fontelle_types::MasterSong {
+                            loss_db: shortfall.min(fontelle_fx::MAX_LOSS_MAKEUP_DB),
+                            ..song
+                        }));
+                    }
+                }
+                if short && !self.measure_only {
+                    self.graph.reset();
+                    let at = done;
+                    kept = Some(crate::render_offline_reporting(
+                        &self.timeline,
+                        &mut self.graph,
+                        self.render_to,
+                        &mut |frames| progress(at + frames),
+                    ));
+                } else {
+                    kept = Some(rendered);
+                }
+            }
+            if self.measure_only {
+                return Ok(0);
+            }
+            if kept.is_none() {
+                self.graph.reset();
+            }
+        }
+        let rendered = match kept {
+            Some(rendered) => rendered,
+            None => {
+                let at = done;
+                crate::render_offline_reporting(
+                    &self.timeline,
+                    &mut self.graph,
+                    self.render_to,
+                    &mut |frames| progress(at + frames),
+                )
+            }
+        };
         let from = self.from.max(0) as usize;
         // Interleaved stereo, so a frame is two samples.
         let end = match self.end {
@@ -170,6 +295,8 @@ struct RunningJob {
     worker: std::thread::JoinHandle<Result<usize, String>>,
     /// The bounce's vocal count — see `Bounce::singing`.
     singing: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Its Masters, whose measures are kept once it is done.
+    masters: Vec<MasterInsert>,
 }
 
 /// `<stem>.wav` in `renders`, or `<stem> 2.wav` and so on when that is taken.
@@ -1520,7 +1647,7 @@ impl Session {
             fade_out_tension: data.fade_out.tension,
             seconds: data.seconds() as f32,
             natural_length: 0,
-            stretched: data.stretch == fontelle_types::ClipStretch::Resample,
+            stretched: data.stretch.follows_block(),
             loop_offset: data.loop_phase,
             fetching: None,
         };
@@ -1536,12 +1663,27 @@ impl Session {
             // at double speed is over in half the ticks and its waveform has
             // to stop there. Pitch with stretch off is deliberately *not* in
             // it: it moves what is heard and nothing about time.
+            //
+            // At the tempo the clip belongs to (`AudioClipData::tempo`), which
+            // is what the player anchors a clip at its own speed to: a song
+            // slowed down stretches the take with its block, and the picture
+            // still ends where the block does.
             let read = f64::from(data.sample_rate) * data.time_rate();
-            let samples = (frames as f64 * f64::from(self.options.sample_rate) / read).round()
-                as fontelle_types::Sample;
-            let from = self.effective_tempo.tick_to_sample(start);
-            preview.natural_length =
-                (self.effective_tempo.sample_to_tick(from + samples) - start).max(0);
+            let bpm = data
+                .tempo
+                .filter(|bpm| *bpm > 0.0 && bpm.is_finite())
+                .unwrap_or_else(|| self.project.tempo_map.tempo_at(start));
+            let seconds = frames as f64 / read;
+            preview.natural_length = if data.stretch == fontelle_types::ClipStretch::IgnoreTempo {
+                // Its seconds are its seconds: however many ticks the song
+                // puts in them from its front.
+                let map = &self.project.tempo_map;
+                let end = map.tick_to_sample(start)
+                    + (seconds * map.sample_rate_hz()).round() as fontelle_types::Sample;
+                (map.sample_to_tick(end) - start).max(0)
+            } else {
+                ((seconds * bpm / 60.0 * fontelle_types::PPQN as f64).round() as Tick).max(0)
+            };
         }
         if frames > 0 {
             // As a fraction of the clip, which is what the canvas draws
@@ -1586,10 +1728,12 @@ impl Session {
         //   frames whatever the pitch. An octave up really is through the
         //   file in half the block, and the picture says so.
         let covered = match data.stretch {
-            fontelle_types::ClipStretch::Off => {
+            fontelle_types::ClipStretch::Off | fontelle_types::ClipStretch::IgnoreTempo => {
                 frames as f64 / data.time_rate().max(f64::MIN_POSITIVE)
             }
-            fontelle_types::ClipStretch::Resample => frames as f64,
+            fontelle_types::ClipStretch::Resample | fontelle_types::ClipStretch::Stretch => {
+                frames as f64
+            }
         };
         let buckets = ((covered / PREVIEW_BUCKET_FRAMES).ceil() as usize)
             .clamp(PREVIEW_BUCKETS_MIN, PREVIEW_BUCKETS_MAX);
@@ -1938,6 +2082,18 @@ impl Session {
         prober: std::sync::Arc<fontelle_host::BundleProber>,
     ) -> Self {
         self.plugins.set_prober(Some(prober));
+        self
+    }
+
+    /// Looks for plugins where the formats nominate, and their libraries in
+    /// the machine's data folders — what the studio does, for a test that is
+    /// about what is installed (the real-plugin soak). The test rig's
+    /// sessions start with [`with_plugin_folders`](Self::with_plugin_folders)
+    /// of nothing.
+    pub fn with_installed_plugins(mut self) -> Self {
+        self.plugins.search_standard_folders(true);
+        self.plugins
+            .set_preset_roots(fontelle_host::PresetRoots::standard());
         self
     }
 
@@ -2399,11 +2555,41 @@ impl Session {
     /// back — `main` calls it once per window opened. What the start menu's
     /// support line is timed by, and nothing else (hub card 0427).
     pub fn count_launch(&mut self) {
+        self.count_launch_on_day(crate::settings::today());
+    }
+
+    /// [`count_launch`](Self::count_launch) on a given day, in days since
+    /// 1970 — the day is the test's to say. Also counts the day toward the
+    /// beta invitation (`Settings::count_use_day`).
+    pub fn count_launch_on_day(&mut self, day: u32) {
         let before = self.settings.launches;
         self.settings.count_launch();
-        if self.settings.launches != before
+        let new_day = self.settings.count_use_day(day);
+        if (self.settings.launches != before || new_day)
             && let Err(e) = self.save_settings()
         {
+            self.message = Some(format!("could not write settings: {e}"));
+        }
+    }
+
+    /// Whether to ask now. A Steam copy is updated by Steam and has no beta
+    /// channel of ours to offer.
+    fn beta_invite_due(&self) -> bool {
+        self.settings.beta_invite_due()
+            && crate::distribution::Distribution::here().store().is_none()
+    }
+
+    /// The invitation's answer, whichever it is, written down at once so it
+    /// is never asked again.
+    fn answer_beta_invite(&mut self, yes: bool) {
+        self.settings.beta_invite_said = true;
+        if yes {
+            self.settings.beta_updates = true;
+            self.message = Some(
+                "Beta updates on \u{2014} the start menu will offer the next beta".to_string(),
+            );
+        }
+        if let Err(e) = self.save_settings() {
             self.message = Some(format!("could not write settings: {e}"));
         }
     }
@@ -4569,6 +4755,26 @@ impl Session {
         &mut self.plugins
     }
 
+    /// Where the open clip starts on the song, or 0 with none open.
+    fn open_clip_start(&self) -> fontelle_types::Tick {
+        self.project.clips.get(self.clip).map_or(0, |c| c.start)
+    }
+
+    /// The bar whose key the open clip is in: the last key change at or
+    /// before it, or 0 — the song's own key.
+    fn governing_key_bar(&self) -> u32 {
+        if self.project.key_changes.is_empty() {
+            return 0;
+        }
+        let bar = self.project.meter().bar_at(self.open_clip_start().max(0)).0;
+        self.project
+            .key_changes
+            .iter()
+            .rev()
+            .find(|c| c.bar <= bar)
+            .map_or(0, |c| c.bar)
+    }
+
     pub fn project(&self) -> &Project {
         &self.project
     }
@@ -5188,6 +5394,8 @@ impl Session {
                 sample_rate: self.options.sample_rate,
                 vocals: None,
                 singing: Default::default(),
+                masters: Vec::new(),
+                measure_only: false,
             },
             AfterBounce::Row {
                 index,
@@ -5319,6 +5527,8 @@ impl Session {
                 sample_rate: self.options.sample_rate,
                 vocals: None,
                 singing: Default::default(),
+                masters: Vec::new(),
+                measure_only: false,
             },
             AfterBounce::Row {
                 index,
@@ -5357,9 +5567,191 @@ impl Session {
         let (mut bounce, then) = self.prepare_export(export)?;
         bounce.vocals = self.render_vocals.take();
         let path = bounce.path.clone();
+        let masters = bounce.masters.clone();
         let clipped = bounce.run(&mut |_| {});
         self.end_render();
-        self.finish_bounce(then, &path, clipped?)
+        let clipped = clipped?;
+        self.keep_measures(&masters);
+        self.finish_bounce(then, &path, clipped)
+    }
+
+    /// What an automated control is at `tick` in the song: where its knob
+    /// sits and its read-out (board report #61, Ty, 2026-12-03: *"when
+    /// automation happens the knob its affecting isnt shown being changed in
+    /// realtime"*). The lane's value by §12.2's rules
+    /// (`fontelle_model::automation_at`), read out the way the knob's own
+    /// panel reads one — an effect's by its spec, anything else as a share.
+    pub fn automated_param(
+        &self,
+        address: &fontelle_types::ParamAddress,
+        tick: fontelle_types::Tick,
+    ) -> Option<(f32, String)> {
+        let value = fontelle_model::automation_at(&self.project, address, tick)? as f32;
+        let value = value.clamp(0.0, 1.0);
+        let display = match fontelle_types::ParamTarget::parse(address) {
+            Some(fontelle_types::ParamTarget::Insert { track, slot, param }) => self
+                .project
+                .mixer
+                .tracks
+                .get(track)
+                .and_then(|t| t.inserts.get(slot))
+                .and_then(|insert| {
+                    let spec = insert.config.specs().iter().find(|s| s.id == param)?;
+                    Some(fontelle_ui::canvas::display_of(
+                        spec,
+                        spec.denormalise(value),
+                    ))
+                }),
+            _ => None,
+        };
+        Some((
+            value,
+            display.unwrap_or_else(|| format!("{:.0}%", value * 100.0)),
+        ))
+    }
+
+    /// Measures the whole song for its leveling Masters and keeps the
+    /// measure in each, so playing starts at the gain the song wants — as
+    /// one undo. Here and now; the window's runs beside it
+    /// ([`StudioHost::measure_song`]).
+    pub fn measure_song(&mut self) -> Result<String, String> {
+        let (bounce, then) = self.prepare_measure()?;
+        let masters = bounce.masters.clone();
+        let ran = bounce.run(&mut |_| {});
+        self.end_render();
+        ran?;
+        self.keep_measures(&masters);
+        self.finish_bounce(then, Path::new(""), 0)
+    }
+
+    /// The leveling Masters among a render's taps.
+    fn leveling_masters(
+        &self,
+        taps: &HashMap<(MixerTrackId, usize), std::sync::Arc<fontelle_engine::MasterTap>>,
+    ) -> Vec<MasterInsert> {
+        let mut masters: Vec<MasterInsert> = taps
+            .iter()
+            .filter_map(|((id, slot), tap)| {
+                let insert = self.project.mixer.tracks.get(*id)?.inserts.get(*slot)?;
+                match insert.config {
+                    fontelle_types::EffectConfig::Master(config) if config.auto_level => {
+                        Some(MasterInsert {
+                            key: (*id, *slot),
+                            tap: std::sync::Arc::clone(tap),
+                            target: config.target_lufs,
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        masters.sort_by_key(|m| m.key);
+        masters
+    }
+
+    /// A render of the whole song for its Masters to measure, with no file.
+    /// Needs no saved project: nothing is written.
+    fn prepare_measure(&mut self) -> Result<(Bounce, AfterBounce), String> {
+        let leveling = self.project.mixer.tracks.values().any(|track| {
+            track.inserts.iter().any(|insert| {
+                matches!(
+                    insert.config,
+                    fontelle_types::EffectConfig::Master(config) if config.auto_level
+                )
+            })
+        });
+        if !leveling {
+            return Err(
+                "there is no Master leveling this song \u{2014} add one to measure for".to_string(),
+            );
+        }
+        let options = RealiseOptions {
+            quality: crate::RENDER_QUALITY,
+            ..self.options
+        };
+        let realised = self.realise_for_render(options)?;
+        let masters = self.leveling_masters(&realised.master_taps);
+        let timeline = fontelle_sequencer::compile_with(
+            &self.project,
+            &fontelle_sequencer::NodeMaps {
+                channels: &realised.channel_nodes,
+                params: &realised.param_nodes,
+                audio: &realised.audio_nodes,
+            },
+            fontelle_sequencer::CompileScope::Song,
+        );
+        let tempo = fontelle_model::effective_tempo_map(&self.project);
+        let to = tempo
+            .tick_to_sample(crate::song_end_tick(&self.project))
+            .max(0);
+        // And two seconds of what rings on: a tail is part of how loud a
+        // song is, but a gated measure does not care for its silence.
+        let render_to = to + 2 * i64::from(self.options.sample_rate);
+        Ok((
+            Bounce {
+                timeline,
+                graph: realised.graph,
+                render_to,
+                from: 0,
+                end: BounceEnd::At(to),
+                floor: 0,
+                path: PathBuf::new(),
+                sample_rate: self.options.sample_rate,
+                vocals: None,
+                singing: Default::default(),
+                masters,
+                measure_only: true,
+            },
+            AfterBounce::Measure,
+        ))
+    }
+
+    /// Each Master's measure from a finished render, into its config — one
+    /// undo for them all — and onto the running graph.
+    fn keep_measures(&mut self, masters: &[MasterInsert]) {
+        let mut edits: Vec<Box<dyn Command>> = Vec::new();
+        let mut publish = Vec::new();
+        for master in masters {
+            let (id, slot) = (&master.key.0, &master.key.1);
+            let Some(song) = master.tap.held_song() else {
+                continue;
+            };
+            let Some(fontelle_types::EffectConfig::Master(config)) = self
+                .project
+                .mixer
+                .tracks
+                .get(*id)
+                .and_then(|track| track.inserts.get(*slot))
+                .map(|insert| insert.config)
+            else {
+                continue;
+            };
+            if config.song == Some(song) {
+                continue;
+            }
+            let config = fontelle_types::EffectConfig::Master(fontelle_types::MasterConfig {
+                song: Some(song),
+                ..config
+            });
+            edits.push(Box::new(fontelle_model::RestoreInsertConfig::new(
+                *id, *slot, config,
+            )));
+            publish.push(((*id, *slot), config));
+        }
+        if edits.is_empty() {
+            return;
+        }
+        self.run(Box::new(fontelle_model::Compound::new(
+            "Measure the song",
+            edits,
+        )));
+        for (key, config) in publish {
+            if let Some(controls) = self.effect_controls.get_mut(&key) {
+                controls.publish(config);
+            }
+        }
+        self.dirty = true;
+        self.touch();
     }
 
     /// Everything of an export that needs the session: the graph, the
@@ -5392,6 +5784,7 @@ impl Session {
             ..self.options
         };
         let realised = self.realise_for_render(options)?;
+        let masters = self.leveling_masters(&realised.master_taps);
         let timeline = fontelle_sequencer::compile_with(
             &self.project,
             &fontelle_sequencer::NodeMaps {
@@ -5440,6 +5833,8 @@ impl Session {
                 sample_rate: self.options.sample_rate,
                 vocals: None,
                 singing: Default::default(),
+                masters,
+                measure_only: false,
             },
             AfterBounce::Export,
         ))
@@ -5484,6 +5879,32 @@ impl Session {
                 Ok(said)
             }
             AfterBounce::Vocal(after) => self.finish_vocal(after, path),
+            AfterBounce::Measure => {
+                // What the first leveling Master now knows, in its words.
+                let measured = self.project.mixer.tracks.values().find_map(|track| {
+                    track.inserts.iter().find_map(|insert| match insert.config {
+                        fontelle_types::EffectConfig::Master(config) if config.auto_level => {
+                            config.song.map(|song| (song, config.target_lufs))
+                        }
+                        _ => None,
+                    })
+                });
+                match measured {
+                    Some((song, target)) => {
+                        let gain = (target - song.lufs
+                            + song.loss_db.min(fontelle_fx::MAX_LOSS_MAKEUP_DB))
+                        .clamp(-24.0, 24.0);
+                        Ok(format!(
+                            "Measured the song at {:.1} LUFS \u{2014} Master sets {gain:+.1} dB \
+                             to bring it to {target:.0}",
+                            song.lufs
+                        ))
+                    }
+                    None => Err(
+                        "the song is silent \u{2014} there is no loudness to measure".to_string(),
+                    ),
+                }
+            }
             AfterBounce::Row {
                 index,
                 at,
@@ -5592,7 +6013,8 @@ impl Session {
         bounce.vocals = self.render_vocals.take();
         let singing = std::sync::Arc::clone(&bounce.singing);
         let path = bounce.path.clone();
-        let total = bounce.render_to.max(1);
+        let total = (bounce.render_to * bounce.passes()).max(1);
+        let masters = bounce.masters.clone();
         let done = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
         let counter = std::sync::Arc::clone(&done);
         let worker = std::thread::Builder::new()
@@ -5606,7 +6028,12 @@ impl Session {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let label = format!("{verb} {file}");
+        // A measure writes no file: it is the song that is being measured.
+        let label = if file.is_empty() {
+            format!("{verb} the song")
+        } else {
+            format!("{verb} {file}")
+        };
         self.job = Some(RunningJob {
             label: label.clone(),
             total,
@@ -5615,6 +6042,7 @@ impl Session {
             then,
             worker,
             singing,
+            masters,
         });
         Ok(format!("{label}\u{2026}"))
     }
@@ -5649,7 +6077,10 @@ impl Session {
         // is back in its bay, and the render's plugins can be closed.
         self.end_render();
         let result = match joined {
-            Ok(Ok(clipped)) => self.finish_bounce(job.then, &job.path, clipped),
+            Ok(Ok(clipped)) => {
+                self.keep_measures(&job.masters);
+                self.finish_bounce(job.then, &job.path, clipped)
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => Err("the render stopped with an error".to_string()),
         };
@@ -5820,7 +6251,7 @@ impl Session {
     /// [`eq_config`](StudioHost::eq_config)'s general case: the curve editor
     /// wants the EQ specifically, and publishing to the live end wants
     /// whatever is there.
-    fn insert_config(&self, strip: usize, slot: usize) -> Option<fontelle_types::EffectConfig> {
+    pub fn insert_config(&self, strip: usize, slot: usize) -> Option<fontelle_types::EffectConfig> {
         let id = self.mixer_track_ids().get(strip).copied()?;
         // `None` for an insert holding a plugin: there is no `EffectConfig`
         // behind one, and every caller here asks this first.
@@ -6080,6 +6511,22 @@ impl Session {
                         .ok()?
                         .patch;
                 fontelle_core::patch_params::value(&patch, &param).map(f64::from)
+            }
+            // A clip's own knobs, where its Gain and Pan show them.
+            ParamTarget::ClipGain(clip) => {
+                let ClipSource::Audio(data) = &self.project.clips.get(clip)?.source else {
+                    return None;
+                };
+                let span = fontelle_types::MAX_CLIP_GAIN_DB - fontelle_types::MIN_CLIP_GAIN_DB;
+                Some(f64::from(
+                    ((data.gain_db - fontelle_types::MIN_CLIP_GAIN_DB) / span).clamp(0.0, 1.0),
+                ))
+            }
+            ParamTarget::ClipPan(clip) => {
+                let ClipSource::Audio(data) = &self.project.clips.get(clip)?.source else {
+                    return None;
+                };
+                Some(f64::from((data.pan + 1.0).clamp(0.0, 2.0) / 2.0))
             }
             ParamTarget::Insert { track, slot, param } => {
                 let insert = self.project.mixer.tracks.get(track)?.inserts.get(slot)?;
@@ -10882,6 +11329,10 @@ impl StudioHost for Session {
         self.plugins.scan_once();
     }
 
+    fn interface_scale(&self) -> f32 {
+        self.settings.interface_scale()
+    }
+
     fn favorites(&self) -> Vec<fontelle_types::Favorite> {
         self.settings.favorites.clone()
     }
@@ -12273,6 +12724,10 @@ impl StudioHost for Session {
         self.start_bounce(|s| s.prepare_export(options), "Exporting")
     }
 
+    fn begin_measure_song(&mut self) -> Result<String, String> {
+        self.start_bounce(|s| s.prepare_measure(), "Measuring")
+    }
+
     fn pump_session(&mut self) -> bool {
         self.pump_collab();
         self.sharing.is_some()
@@ -12408,11 +12863,33 @@ impl StudioHost for Session {
                 default: 0,
             });
         }
-        self.fetch_question()
-            .map(|question| fontelle_ui::document::SessionQuestion {
+        if let Some(question) = self.fetch_question() {
+            return Some(fontelle_ui::document::SessionQuestion {
                 lines: question.lines,
                 buttons: vec!["Fetch".to_string(), "Not now".to_string()],
                 default: 0,
+            });
+        }
+        // Last of all: nothing waits on it, and anything above is somebody
+        // or something that does (Ty, 2026-12-04: *"show a one time popup
+        // saying something along the lines of like how they used the app
+        // frequently and asking if they want to get beta updates to get new
+        // features ahead of time but warn that they may be more unstable"*).
+        // Enter and Escape both mean no: a beta is asked for, never handed.
+        self.beta_invite_due()
+            .then(|| fontelle_ui::document::SessionQuestion {
+                lines: vec![
+                    "You\u{2019}ve been coming back to Fontelle a lot \u{2014} thank you!"
+                        .to_string(),
+                    "Want new features weeks early? Beta updates bring each one as soon as \
+                     it\u{2019}s ready."
+                        .to_string(),
+                    "A beta is less stable than a regular release, so expect the odd rough edge."
+                        .to_string(),
+                    "You can change this any time in Settings, under Updates.".to_string(),
+                ],
+                buttons: vec![BETA_INVITE_YES.to_string(), BETA_INVITE_NO.to_string()],
+                default: 1,
             })
     }
 
@@ -12472,6 +12949,9 @@ impl StudioHost for Session {
         }
         if self.fetch_question().is_some() {
             return self.answer_fetch(answer == 0);
+        }
+        if self.beta_invite_due() {
+            self.answer_beta_invite(answer == 0);
         }
         Ok(())
     }
@@ -13140,6 +13620,10 @@ impl StudioHost for Session {
                         crate::settings::SettingRow::CornerRounding => {
                             (self.theme.metrics.corner_radius / MAX_CORNER_ROUNDING).clamp(0.0, 1.0)
                         }
+                        crate::settings::SettingRow::InterfaceScale => {
+                            let (low, high) = crate::settings::INTERFACE_SCALE_RANGE;
+                            ((self.settings.interface_scale() - low) / (high - low)).clamp(0.0, 1.0)
+                        }
                         crate::settings::SettingRow::PictureStrength => self.picture_strength(),
                         crate::settings::SettingRow::PictureSize(panel) => {
                             let (low, high) = crate::settings::PICTURE_SIZE_RANGE;
@@ -13260,6 +13744,20 @@ impl StudioHost for Session {
             return;
         };
         match row {
+            crate::settings::SettingRow::InterfaceScale => {
+                let (low, high) = crate::settings::INTERFACE_SCALE_RANGE;
+                let step = crate::settings::INTERFACE_SCALE_STEP;
+                let scale = low + fraction.clamp(0.0, 1.0) * (high - low);
+                let scale = ((scale / step).round() * step).clamp(low, high);
+                let percent = (scale * 100.0).round() as u16;
+                if percent != self.settings.interface_scale_percent {
+                    self.settings.interface_scale_percent = percent;
+                    if let Err(e) = self.save_settings() {
+                        self.message = Some(format!("could not write settings: {e}"));
+                    }
+                }
+                return;
+            }
             crate::settings::SettingRow::CornerRounding => {
                 let radius = (fraction.clamp(0.0, 1.0) * MAX_CORNER_ROUNDING).round();
                 if let Err(e) = self.edit_theme(|t| t.metrics.corner_radius = radius) {
@@ -14902,6 +15400,83 @@ impl StudioHost for Session {
         Session::instrument_param_from_text(self, address, text)
     }
 
+    fn automated_param(
+        &self,
+        address: &fontelle_types::ParamAddress,
+        tick: fontelle_types::Tick,
+    ) -> Option<(f32, String)> {
+        Session::automated_param(self, address, tick)
+    }
+
+    fn automated_mixer(&self, strip: usize, tick: Tick) -> (Option<f32>, Option<f32>) {
+        use fontelle_types::ParamTarget;
+        let Some(id) = self.mixer_track_ids().get(strip).copied() else {
+            return (None, None);
+        };
+        let gain = fontelle_model::automation_at(
+            &self.project,
+            &ParamTarget::TrackGain(id).address(),
+            tick,
+        )
+        .map(|v| {
+            let span = fontelle_engine::GAIN_MAX_DB - fontelle_engine::GAIN_MIN_DB;
+            fontelle_engine::GAIN_MIN_DB + (v as f32).clamp(0.0, 1.0) * span
+        });
+        let pan = fontelle_model::automation_at(
+            &self.project,
+            &ParamTarget::TrackPan(id).address(),
+            tick,
+        )
+        .map(|v| (v as f32).clamp(0.0, 1.0) * 2.0 - 1.0);
+        (gain, pan)
+    }
+
+    fn insert_param_from_text(
+        &self,
+        strip: usize,
+        slot: usize,
+        param: &str,
+        text: &str,
+    ) -> Option<f32> {
+        let config = self.insert_config(strip, slot)?;
+        // The panel hands back a full address; the spec is named by the id
+        // inside it.
+        let id = match fontelle_types::ParamTarget::parse(&fontelle_types::ParamAddress::new(param))
+        {
+            Some(fontelle_types::ParamTarget::Insert { param, .. }) => param,
+            _ => param.to_string(),
+        };
+        let spec = config.specs().iter().find(|spec| spec.id == id)?;
+        let text = text.trim();
+        // A stepped knob's positions by name: "phone", "off".
+        if let Some(at) = spec
+            .positions
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(text))
+        {
+            return Some(spec.normalise(spec.min + at as f32));
+        }
+        let typed = fontelle_ui::canvas::parse_typed(text)?;
+        use fontelle_types::Unit;
+        let plain = match (spec.unit, typed.unit.as_str()) {
+            // "37%" on a percent knob is 37; on anything else, that share of
+            // the knob's travel.
+            (Unit::Percent, "%") => typed.value * 100.0,
+            (_, "%") => return Some(typed.value.clamp(0.0, 1.0)),
+            (Unit::Milliseconds, "s") => typed.value * 1000.0,
+            (Unit::Seconds, "ms") => typed.value / 1000.0,
+            (Unit::Switch, _) => {
+                if typed.value >= 0.5 {
+                    spec.max
+                } else {
+                    spec.min
+                }
+            }
+            _ => typed.value,
+        };
+        Some(spec.normalise(spec.clamp(plain)))
+    }
+
     fn instrument(&self) -> Option<InstrumentView> {
         let channel_id = self.selected_channel_id()?;
         let channel = self.project.channels.get(channel_id)?;
@@ -15137,7 +15712,33 @@ impl StudioHost for Session {
     }
 
     fn song_key(&self) -> Option<fontelle_types::KeyScale> {
-        self.project.key.clone()
+        self.project.key_at(self.open_clip_start())
+    }
+
+    fn key_at_bar(&self, bar: u32) -> Option<fontelle_types::KeyScale> {
+        self.project.key_at_bar(bar)
+    }
+
+    fn key_changes(&self) -> Vec<fontelle_types::KeyChange> {
+        self.project.key_changes.clone()
+    }
+
+    fn put_key_change(&mut self, bar: u32, key: Option<fontelle_types::KeyScale>) {
+        self.run(Box::new(fontelle_model::SetKeyChange::put(bar, key)));
+        self.let_go();
+        self.touch();
+    }
+
+    fn remove_key_change(&mut self, bar: u32) {
+        self.run(Box::new(fontelle_model::SetKeyChange::remove(bar)));
+        self.let_go();
+        self.touch();
+    }
+
+    fn move_key_change(&mut self, from: u32, to: u32) {
+        self.run(Box::new(fontelle_model::MoveKeyChange::new(from, to)));
+        self.let_go();
+        self.touch();
     }
 
     fn set_song_key(
@@ -15150,8 +15751,15 @@ impl StudioHost for Session {
             || "No scale".to_string(),
             |key| format!("Scale: {}", key.label()),
         );
-        let mut parts: Vec<Box<dyn fontelle_model::Command>> =
-            vec![Box::new(fontelle_model::SetKey::new(key))];
+        // The key where the open clip is: the song's own, or the key change
+        // it is under (board report #59) — a clip at bar 9 after a change at
+        // bar 5 sets bar 5's key, not bar 1's.
+        let governing = self.governing_key_bar();
+        let mut parts: Vec<Box<dyn fontelle_model::Command>> = vec![if governing == 0 {
+            Box::new(fontelle_model::SetKey::new(key))
+        } else {
+            Box::new(fontelle_model::SetKeyChange::put(governing, key))
+        }];
         if !fitted.is_empty() {
             let (ids, keys) = fitted.into_iter().unzip();
             parts.push(Box::new(fontelle_model::SetNoteKeys::new(
@@ -16061,10 +16669,22 @@ impl StudioHost for Session {
             .get(&(id, slot))
             .map_or(fontelle_fx::MasterReading::SILENT, |tap| tap.read());
         Some(fontelle_ui::canvas::MasterMeterView {
-            loudness_lufs: reading.loudness_lufs,
+            momentary_lufs: reading.momentary_lufs,
+            short_term_lufs: reading.short_term_lufs,
+            integrated_lufs: reading.integrated_lufs,
             target_lufs: config.auto_level.then_some(config.target_lufs),
             level_db: reading.level_db,
             reduction_db: reading.reduction_db,
+            peak_db: reading.peak_db,
+            ceiling_db: config.ceiling_db,
+            correlation: reading.correlation,
+            song_lufs: config.song.map(|song| song.lufs),
+            measured: config.song.is_some(),
+            heard_s: reading.heard_s,
+            measuring: self
+                .job
+                .as_ref()
+                .is_some_and(|job| matches!(job.then, AfterBounce::Measure)),
         })
     }
 
@@ -16743,13 +17363,14 @@ impl StudioHost for Session {
                 }
             }
             ArrangeEdit::TrimStart { ids, tick_delta } => {
+                // Audio and parts both: a part's front trims with its notes
+                // kept in place (Ty, 2026-12-04). The command refuses a
+                // prefab's instance with a sentence, which `run` says.
                 for id in ids {
-                    let audio = self
-                        .project
-                        .clips
-                        .get(id)
-                        .is_some_and(|clip| matches!(clip.source, ClipSource::Audio(_)));
-                    if audio {
+                    let fronted = self.project.clips.get(id).is_some_and(|clip| {
+                        matches!(clip.source, ClipSource::Audio(_) | ClipSource::Notes(_))
+                    });
+                    if fronted {
                         self.run(Box::new(fontelle_model::TrimClipStart::new(id, tick_delta)));
                     }
                 }
@@ -16993,6 +17614,55 @@ impl StudioHost for Session {
                     fontelle_ui::canvas::FadeEnd::Out => data.fade_out.frames = frames,
                 }
                 self.run(Box::new(fontelle_model::SetAudioClip::new(clip, data)));
+            }
+            // The same fade on several takes (board report #57): one
+            // `SetAudioClips`, whose `merge_with` folds a whole drag into one
+            // undo, as `SetAudioClip` does for one.
+            ArrangeEdit::SetFades { end, fades } => {
+                let items: Vec<(ClipId, fontelle_types::AudioClipData)> = fades
+                    .into_iter()
+                    .filter_map(|(clip, fraction)| {
+                        let ClipSource::Audio(data) = &self.project.clips.get(clip)?.source else {
+                            return None;
+                        };
+                        let mut data = data.clone();
+                        let frames = (f64::from(fraction.clamp(0.0, 1.0))
+                            * data.source_frames() as f64)
+                            .round() as fontelle_types::Sample;
+                        match end {
+                            fontelle_ui::canvas::FadeEnd::In => data.fade_in.frames = frames,
+                            fontelle_ui::canvas::FadeEnd::Out => data.fade_out.frames = frames,
+                        }
+                        Some((clip, data))
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    self.run(Box::new(fontelle_model::SetAudioClips::new(items)));
+                }
+            }
+            ArrangeEdit::SetFadeTensions {
+                end,
+                clips,
+                tension,
+            } => {
+                let tension = tension.clamp(-1.0, 1.0);
+                let items: Vec<(ClipId, fontelle_types::AudioClipData)> = clips
+                    .into_iter()
+                    .filter_map(|clip| {
+                        let ClipSource::Audio(data) = &self.project.clips.get(clip)?.source else {
+                            return None;
+                        };
+                        let mut data = data.clone();
+                        match end {
+                            fontelle_ui::canvas::FadeEnd::In => data.fade_in.tension = tension,
+                            fontelle_ui::canvas::FadeEnd::Out => data.fade_out.tension = tension,
+                        }
+                        Some((clip, data))
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    self.run(Box::new(fontelle_model::SetAudioClips::new(items)));
+                }
             }
             ArrangeEdit::SetFadeTension { clip, end, tension } => {
                 let Some(ClipSource::Audio(data)) = self.project.clips.get(clip).map(|c| &c.source)

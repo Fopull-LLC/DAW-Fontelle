@@ -123,6 +123,14 @@ pub fn a_session_in(project: Project, bundle: Option<std::path::PathBuf>) -> fon
     .with_graphs(graphs, realised.track_controls)
     .with_param_nodes(realised.param_nodes)
     .with_settings_path(dir.join("settings.json"))
+    // No plugins but a test's own. Opening the effect menu scans for them,
+    // and the standard folders are whatever this machine has installed:
+    // three hundred-odd bundles dlopened per test, and two tests doing it at
+    // once hung inside the GPU driver's initialisation for four hours
+    // (2026-12-04, `springy_lists`, both menu tests stuck in
+    // libnvidia-glcore). A test about installed plugins says
+    // `with_installed_plugins`.
+    .with_plugin_folders(Vec::new())
 }
 
 /// A blank project with **one empty clip** on its first row — the shape
@@ -171,4 +179,30 @@ pub fn a_project_with_a_clip(bars: i64, bpm: f64, sample_rate: u32) -> Project {
 /// [`a_project_with_a_clip`] at the rig's own rate and tempo.
 pub fn a_clip_project(bars: i64) -> Project {
     a_project_with_a_clip(bars, BPM, SR)
+}
+
+/// A 16-bit mono WAV of a 220 Hz tone, `seconds` long, at `rate` — a take
+/// for a test that needs a real file to import.
+pub fn write_tone_wav(path: &std::path::Path, rate: u32, seconds: f32) {
+    let frames = (rate as f32 * seconds) as usize;
+    let data = frames as u32 * 2;
+    let mut bytes = Vec::with_capacity(44 + frames * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data.to_le_bytes());
+    for i in 0..frames {
+        let t = i as f32 / rate as f32;
+        let v = ((t * 220.0 * std::f32::consts::TAU).sin() * 0.4 * f32::from(i16::MAX)) as i16;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, bytes).expect("the take must be writable");
 }

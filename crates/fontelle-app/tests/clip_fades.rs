@@ -208,3 +208,41 @@ fn a_fade_reaches_the_compiled_placement() {
     let _ = PPQN;
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Board report #57: a fade dragged on several selected clips lands on each,
+/// and a whole drag of it is one undo.
+#[test]
+fn a_fade_on_several_clips_lands_on_each_and_undoes_as_one() {
+    let dir = scratch("several");
+    let (mut session, first) = with_a_take(&dir);
+    let second_path = dir.join("take2.wav");
+    let samples: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.03).sin() * 0.5).collect();
+    std::fs::write(&second_path, build_wav(48_000, 1, &samples)).unwrap();
+    session
+        .drop_file(&second_path)
+        .expect("the second take imports");
+    let second = session
+        .clips()
+        .into_iter()
+        .find(|c| c.kind == ClipKind::Audio && c.id != first)
+        .expect("a second take")
+        .id;
+    for step in 1..=5 {
+        let f = step as f32 * 0.05;
+        session.arrange(ArrangeEdit::SetFades {
+            end: FadeEnd::Out,
+            fades: vec![(first, f), (second, f / 2.0)],
+        });
+    }
+    session.end_gesture();
+    assert_eq!(session.audio_clip(first).unwrap().fade_out.frames, 6_000);
+    assert_eq!(session.audio_clip(second).unwrap().fade_out.frames, 6_000);
+    session.undo();
+    assert_eq!(session.audio_clip(first).unwrap().fade_out.frames, 0);
+    assert_eq!(
+        session.audio_clip(second).unwrap().fade_out.frames,
+        0,
+        "one undo"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

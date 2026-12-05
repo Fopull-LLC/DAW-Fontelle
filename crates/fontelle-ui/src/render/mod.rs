@@ -459,6 +459,8 @@ pub struct TimelineChrome<'a> {
     /// Whether the Stretch switch is on, so its chip is lit — see
     /// `TimelineControl::Stretch`.
     pub stretch: bool,
+    /// Which mode the Stretch chip is in — what it says.
+    pub stretch_mode: fontelle_types::ClipStretch,
     /// Which one the pointer is over, so it lights before it is pressed.
     pub hover: Option<TimelineControl>,
     /// The block under the pointer and which part of it, so an audio block
@@ -524,6 +526,10 @@ pub struct TimelineChrome<'a> {
     pub meter_selected: Option<u32>,
     /// While a flag is dragged: the bar it would land on.
     pub meter_moving: Option<u32>,
+    /// Where the key changes (board report #59), each a flag on the ruler.
+    pub key_changes: &'a [fontelle_types::KeyChange],
+    /// The key change chosen on the ruler, which the roll's key boxes edit.
+    pub key_selected: Option<u32>,
     /// The rest of a shift- or ctrl-clicked set of rows, lit the same.
     pub also_selected: &'a [usize],
     /// How strongly to draw the ghost of a first clip, 0..1, while the
@@ -672,8 +678,19 @@ pub struct InstrumentChrome<'a> {
     pub hover_preset: Option<usize>,
     /// The same, for the key row.
     pub hover_key: Option<usize>,
-    /// A Master's loudness strip, and where it goes.
-    pub meter: Option<(Rect, crate::canvas::MasterMeterView)>,
+    /// A Master's monitor deck, and where its parts go.
+    pub meter: Option<MasterChrome>,
+}
+
+/// A Master's window's own parts (`canvas::master_meter`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterChrome {
+    pub deck: crate::canvas::MasterDeckLayout,
+    pub view: crate::canvas::MasterMeterView,
+    /// The short-term and momentary lines, already across the graph.
+    pub trace: Vec<(f32, f32)>,
+    pub momentary: Vec<(f32, f32)>,
+    pub hover_measure: bool,
 }
 
 /// The mixer panel's contents (TDD §13).
@@ -3151,6 +3168,16 @@ pub fn draw_welcome(scene: &mut Scene, theme: &Theme, labels: &Labels, chrome: &
             hot(WelcomeHit::SupportFontelle),
         );
     }
+    if !l.report_link.is_empty() {
+        draw_welcome_link(
+            scene,
+            theme,
+            labels,
+            crate::canvas::REPORT_LINK_LABEL,
+            l.report_link,
+            hot(WelcomeHit::ReportIssue),
+        );
+    }
 
     // The support line (hub card 0427): quiet words in the muted ink, the
     // address in the accent as the link it is — the whole line answers the
@@ -4294,6 +4321,21 @@ pub fn draw_context_menu(
         );
     }
 
+    // Rows slide in and out at the menu's edges: clipped to its room, so
+    // one partly in sight is part of a row, not a row drawn over the frame.
+    let room = menu.room();
+    scene.push_layer(
+        Fill::NonZero,
+        BlendMode::default(),
+        1.0,
+        Affine::IDENTITY,
+        &KRect::new(
+            room.x as f64,
+            room.y as f64,
+            room.right() as f64,
+            room.bottom() as f64,
+        ),
+    );
     for (index, (row, entry)) in menu.rows.iter().zip(menu.entries.iter()).enumerate() {
         if row.is_empty() {
             continue;
@@ -4377,6 +4419,7 @@ pub fn draw_context_menu(
             if entry.enabled { p.text } else { p.text_muted },
         );
     }
+    scene.pop_layer();
 }
 
 /// What a text field needs drawn, beyond the string itself.
@@ -8565,6 +8608,221 @@ pub fn draw_icon(scene: &mut Scene, icon: crate::icon::Icon, area: Rect, color: 
     }
 }
 
+/// A Master's monitor deck: the loudness graph, the six read-outs, the
+/// status line and its button, and a card behind each stage's knobs (Ty,
+/// 2026-11-13: *"some more interesting and immersive buttons and maybe some
+/// indicators and monitors"*).
+fn draw_master_deck(scene: &mut Scene, theme: &Theme, labels: &Labels, master: &MasterChrome) {
+    use crate::canvas::{
+        MASTER_AXIS_LUFS, master_axis_label, master_big, master_lufs_y, master_measure_caption,
+        master_status, master_target_label, master_tiles,
+    };
+    let p = &theme.palette;
+    let m = &theme.metrics;
+    let deck = &master.deck;
+    let view = &master.view;
+    let radius = m.corner_radius + 2.0;
+
+    // The cards first, under everything a card holds.
+    for (_, card) in &deck.cards {
+        fill_rect_vertical(
+            scene,
+            *card,
+            radius,
+            mix(p.panel, p.accent, 0.07),
+            mix(p.panel, p.window, 0.35),
+        );
+        stroke_rect_rounded(scene, *card, radius, 1.0, mix(p.border, p.accent, 0.25));
+    }
+
+    // The graph: a lit glass panel, the scale, the target band, then the
+    // momentary line faint and the short-term line bright over its fill.
+    let g = deck.graph;
+    fill_rect_vertical(
+        scene,
+        g,
+        radius,
+        mix(p.window, p.accent, 0.10),
+        mix(p.window, Color([0, 0, 0, 255]), 0.25),
+    );
+    for lufs in MASTER_AXIS_LUFS {
+        let y = master_lufs_y(g, lufs).round() + 0.5;
+        fill_rect(
+            scene,
+            Rect::new(g.x + 1.0, y, g.width - 2.0, 1.0),
+            p.grid_line.with_alpha(0x90),
+        );
+        if let Some(text) = labels.get_small(&master_axis_label(lufs)) {
+            draw_text_clipped(
+                scene,
+                text,
+                g,
+                g.right() - text.width - 6.0,
+                y - text.height - 1.0,
+                p.text_muted.with_alpha(0xb0),
+            );
+        }
+    }
+    if let Some(target) = view.target_lufs {
+        let y = master_lufs_y(g, target);
+        let band = (master_lufs_y(g, target - 1.0) - y).abs();
+        fill_rect(
+            scene,
+            Rect::new(g.x + 1.0, y - band, g.width - 2.0, band * 2.0),
+            p.accent.with_alpha(0x1c),
+        );
+        fill_rect(
+            scene,
+            Rect::new(g.x + 1.0, y.round(), g.width - 2.0, 1.5),
+            p.accent.with_alpha(0xc0),
+        );
+        if let Some(text) = labels.get_small(&master_target_label(target)) {
+            draw_text_clipped(scene, text, g, g.x + 10.0, y + 3.0, p.accent);
+        }
+    }
+    stroke_polyline(
+        scene,
+        &master.momentary,
+        g,
+        1.0,
+        p.text_muted.with_alpha(0x70),
+    );
+    fill_under_polyline(scene, &master.trace, g, p.accent.with_alpha(0x2a));
+    glow_polyline(scene, &master.trace, g, p.accent);
+    if let Some(&(x, y)) = master.trace.last() {
+        fill_glow(scene, (x - 1.0, y), 7.0, p.accent, 0xa0);
+    }
+    stroke_rect_rounded(scene, g, radius, 1.0, mix(p.border, p.accent, 0.35));
+    // The big number, top left: what the needle says now.
+    let big = master_big(view);
+    if let Some(text) = labels.get_styled(&big, crate::canvas::MASTER_BIG_STYLE) {
+        draw_text_clipped(scene, text, g, g.x + 14.0, g.y + 10.0, p.text);
+        if let Some(unit) = labels.get_small("LUFS short-term") {
+            draw_text_clipped(
+                scene,
+                unit,
+                g,
+                g.x + 16.0,
+                g.y + 12.0 + text.height,
+                p.text_muted,
+            );
+        }
+    }
+
+    // The six read-outs: a caption, a number, a meter.
+    for (tile, rect) in master_tiles(view).iter().zip(deck.tiles) {
+        fill_rect_vertical(scene, rect, radius, mix(p.window, p.accent, 0.05), p.window);
+        stroke_rect_rounded(scene, rect, radius, 1.0, p.border);
+        if let Some(text) = labels.get_small(tile.caption) {
+            draw_text_clipped(scene, text, rect, rect.x + 10.0, rect.y + 6.0, p.text_muted);
+        }
+        if let Some(text) = labels.get(&tile.value) {
+            draw_text_clipped(scene, text, rect, rect.x + 10.0, rect.y + 20.0, p.text);
+        }
+        let bar = Rect::new(rect.x + 10.0, rect.bottom() - 11.0, rect.width - 20.0, 5.0);
+        fill_rect_rounded(scene, bar, 2.5, mix(p.window, p.border, 0.8));
+        let warn = match tile.caption {
+            "Ceiling" => tile.bar.fill > 0.5,
+            "Peak" => tile
+                .bar
+                .mark
+                .is_some_and(|mark| tile.bar.fill >= mark - 0.005),
+            "Stereo" => tile.bar.fill < 0.5,
+            _ => false,
+        };
+        let ink = if warn { p.meter_peak } else { p.accent };
+        let filled = if tile.bar.from_middle {
+            let middle = bar.x + bar.width / 2.0;
+            let at = bar.x + bar.width * tile.bar.fill;
+            fill_rect(
+                scene,
+                Rect::new(middle - 0.5, bar.y - 2.0, 1.0, bar.height + 4.0),
+                p.text_muted,
+            );
+            Rect::new(middle.min(at), bar.y, (at - middle).abs(), bar.height)
+        } else {
+            Rect::new(bar.x, bar.y, bar.width * tile.bar.fill, bar.height)
+        };
+        fill_rect_rounded(scene, filled, 2.5, ink);
+        if let Some(mark) = tile.bar.mark {
+            let x = bar.x + bar.width * mark;
+            fill_rect(
+                scene,
+                Rect::new(x - 1.0, bar.y - 3.0, 2.0, bar.height + 6.0),
+                p.text,
+            );
+        }
+    }
+
+    // The status line: a lamp, the sentence, the button.
+    let status = deck.status;
+    fill_rect_rounded(scene, status, radius, mix(p.window, p.accent, 0.06));
+    stroke_rect_rounded(scene, status, radius, 1.0, p.border);
+    let lamp = if view.measuring || (view.measured && view.target_lufs.is_some()) {
+        p.accent
+    } else if view.target_lufs.is_none() {
+        p.text_muted
+    } else {
+        p.meter
+    };
+    let lamp_at = (status.x + 16.0, status.y + status.height / 2.0);
+    fill_glow(scene, lamp_at, 9.0, lamp, 0x90);
+    fill_glow(scene, lamp_at, 4.0, lighten(lamp, 0.3), 0xff);
+    let sentence_room = Rect::new(
+        status.x + 30.0,
+        status.y,
+        (deck.measure.x - status.x - 38.0).max(0.0),
+        status.height,
+    );
+    if let Some(text) = labels.get(&master_status(view)) {
+        draw_text_clipped(
+            scene,
+            text,
+            sentence_room,
+            sentence_room.x,
+            status.y + (status.height - text.height) / 2.0,
+            p.text,
+        );
+    }
+    let button = deck.measure;
+    let fill = if view.measuring {
+        mix(p.accent, p.window, 0.55)
+    } else if master.hover_measure {
+        lighten(p.accent, 0.18)
+    } else {
+        p.accent
+    };
+    if master.hover_measure && !view.measuring {
+        fill_glow(
+            scene,
+            (
+                button.x + button.width / 2.0,
+                button.y + button.height / 2.0,
+            ),
+            button.width * 0.6,
+            p.accent,
+            0x40,
+        );
+    }
+    fill_rect_vertical(
+        scene,
+        button,
+        button.height / 2.0,
+        lighten(fill, 0.12),
+        fill,
+    );
+    if let Some(text) = labels.get(master_measure_caption(view)) {
+        draw_text_clipped(
+            scene,
+            text,
+            button,
+            button.x + (button.width - text.width) / 2.0,
+            button.y + (button.height - text.height) / 2.0,
+            p.window,
+        );
+    }
+}
+
 fn labels_get<'a>(labels: &'a Labels, caption: &str) -> Option<&'a TextLayout> {
     labels.get(caption)
 }
@@ -8609,30 +8867,10 @@ fn draw_instrument(
         }
     }
 
-    // A Master's loudness strip, under its name: a caption over a value in
-    // each of four cells (`canvas::master_meter`).
-    if let Some((strip, view)) = &chrome.meter {
-        let cells = crate::canvas::master_meter_cells(view);
-        for (cell, (caption, value)) in crate::canvas::master_meter_rects(*strip)
-            .into_iter()
-            .zip(cells.iter())
-        {
-            fill_rect_rounded(scene, cell, m.corner_radius, p.window);
-            stroke_rect_rounded(scene, cell, m.corner_radius, 1.0, p.border);
-            if let Some(text) = labels.get_small(caption) {
-                draw_text_clipped(scene, text, cell, cell.x + 8.0, cell.y + 4.0, p.text_muted);
-            }
-            if let Some(text) = labels.get(value) {
-                draw_text_clipped(
-                    scene,
-                    text,
-                    cell,
-                    cell.x + 8.0,
-                    cell.bottom() - text.height - 4.0,
-                    p.text,
-                );
-            }
-        }
+    // A Master's monitor deck and the cards its knobs sit in
+    // (`canvas::master_meter`).
+    if let Some(master) = &chrome.meter {
+        draw_master_deck(scene, theme, labels, master);
     }
 
     // The key row, above the first heading. A chip rather than a knob, because
@@ -9057,6 +9295,7 @@ fn draw_timeline_toolbar(
         }
         let caption = match control {
             TimelineControl::Snap => &timeline_snap,
+            TimelineControl::Stretch => crate::canvas::stretch_caption(chrome.stretch_mode),
             other => other.label(),
         };
         let Some(text) = labels.get(caption) else {
@@ -10335,6 +10574,60 @@ fn draw_timeline_ruler(
         );
         stroke_rect_rounded(scene, flag, flag.height / 2.0, 1.0, p.accent);
         if let Some(text) = labels.get(&chrome.meter.signature_of(bar).label()) {
+            draw_text_clipped(
+                scene,
+                text,
+                flag,
+                flag.x + (flag.width - text.width) / 2.0,
+                flag.y + (flag.height - text.height) / 2.0,
+                if lit { p.panel } else { p.text },
+            );
+        }
+    }
+    // Each key change's pin on its bar line, under its flag.
+    for (bar, pin) in crate::canvas::key_pins(v, l.grid, l.ruler, chrome.meter, chrome.key_changes)
+    {
+        let ink = if chrome.key_selected == Some(bar) {
+            p.note
+        } else {
+            p.note.with_alpha(0xc0)
+        };
+        fill_rect(scene, pin.stem, ink.with_alpha(0x90));
+        fill_rect(scene, pin.leader, ink.with_alpha(0x90));
+        let h = pin.head;
+        if !h.is_empty() {
+            let mut point = BezPath::new();
+            point.move_to(Point::new(h.x as f64, h.y as f64));
+            point.line_to(Point::new(h.right() as f64, h.y as f64));
+            point.line_to(Point::new((h.x + h.width / 2.0) as f64, h.bottom() as f64));
+            point.close_path();
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                ink.to_peniko(),
+                None,
+                &point,
+            );
+        }
+    }
+    // Where the key changes: a flag beside the signature's, in the note
+    // colour so the two kinds read apart, lit when the key boxes edit it.
+    for (bar, flag) in
+        crate::canvas::key_flags(v, l.grid, l.ruler, chrome.meter, chrome.key_changes)
+    {
+        let lit = chrome.key_selected == Some(bar);
+        let ink = p.note;
+        fill_rect_rounded(
+            scene,
+            flag,
+            flag.height / 2.0,
+            if lit { ink } else { p.panel_header },
+        );
+        stroke_rect_rounded(scene, flag, flag.height / 2.0, 1.0, ink);
+        let Some(change) = chrome.key_changes.iter().find(|c| c.bar == bar) else {
+            continue;
+        };
+        if let Some(text) = labels.get(&change.label()) {
             draw_text_clipped(
                 scene,
                 text,

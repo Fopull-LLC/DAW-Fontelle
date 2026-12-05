@@ -89,12 +89,88 @@ fn the_left_edge_of_an_audio_block_is_its_left_grip() {
     );
 }
 
+/// Ty, 2026-12-04: *"right now you can only drag clips from the right side
+/// of them, and you can't from the left. whether you're cutting it shorter,
+/// extending it, or stretching it … make it so you can do the same from the
+/// left as well."* A part's left edge trims its front in and back out; the
+/// notes stay where they are in the song and the ones the edge passes are
+/// kept, silent, the way the right edge keeps what it hides.
 #[test]
-fn a_note_blocks_left_edge_is_still_its_body() {
+fn a_note_blocks_left_edge_is_its_left_grip_too() {
     let clip = block(new_id(), ClipKind::Notes, BAR * 2, BAR * 2);
     let (x, y) = left_edge(&clip);
     let hit = timeline_hit(&view(), &layout(), std::slice::from_ref(&clip), x, y);
-    assert_eq!(hit, TimelineHit::Clip(clip.id, ClipPart::Body));
+    assert_eq!(hit, TimelineHit::Clip(clip.id, ClipPart::LeftEdge));
+}
+
+#[test]
+fn dragging_a_note_blocks_left_grip_trims_its_front() {
+    let clip = block(new_id(), ClipKind::Notes, BAR * 2, BAR * 2);
+    let mut timeline = Timeline::new(view());
+    timeline.view.snap = SnapDivision::Beat;
+    let clips = vec![clip];
+    let edits = drag_left(&mut timeline, &clips, PPQN);
+    assert_eq!(trims(&edits), PPQN, "{edits:?}");
+    let mut timeline = Timeline::new(view());
+    timeline.view.snap = SnapDivision::Beat;
+    let edits = drag_left(&mut timeline, &clips, -PPQN * 2);
+    assert_eq!(trims(&edits), -PPQN * 2, "and back out past where it began");
+}
+
+/// Two clips side by side: the seam is shared, and which clip a press takes
+/// is the side of the seam it lands on — never the neighbour across it.
+#[test]
+fn at_a_seam_between_two_clips_each_side_takes_its_own_clip() {
+    let mut ids = Arena::<ClipId, ()>::default();
+    let (a, b) = (ids.insert(()), ids.insert(()));
+    for kind in [ClipKind::Notes, ClipKind::Audio] {
+        let clips = vec![block(a, kind, BAR, BAR), block(b, kind, BAR * 2, BAR)];
+        let blk = clip_rect(&view(), layout().grid, &clips[1]);
+        let y = blk.y + blk.height * 0.6;
+        let left_of = timeline_hit(&view(), &layout(), &clips, blk.x - 2.0, y);
+        let right_of = timeline_hit(&view(), &layout(), &clips, blk.x + 2.0, y);
+        assert_eq!(
+            left_of,
+            TimelineHit::Clip(a, ClipPart::RightEdge),
+            "{kind:?}"
+        );
+        assert_eq!(
+            right_of,
+            TimelineHit::Clip(b, ClipPart::LeftEdge),
+            "{kind:?}"
+        );
+    }
+}
+
+/// The left edge mirrors the right: on a clip that stretches, the right edge
+/// stretches it, and so does the left — the whole take squeezed or spread
+/// with its end held still. With the switch on, the first step gives a plain
+/// clip the switch's mode, as the right edge does.
+#[test]
+fn with_stretch_on_the_left_grip_stretches_from_the_front() {
+    let clip = block(new_id(), ClipKind::Audio, BAR * 2, BAR * 2);
+    let clips = vec![clip.clone()];
+    let mut timeline = Timeline::new(view());
+    timeline.view.snap = SnapDivision::Beat;
+    timeline.set_stretch_mode(fontelle_types::ClipStretch::Stretch);
+    let edits = drag_left(&mut timeline, &clips, -PPQN * 4);
+    let mode = edits.iter().position(|e| {
+        matches!(
+            e,
+            ArrangeEdit::SetStretch {
+                stretch: fontelle_types::ClipStretch::Stretch,
+                ..
+            }
+        )
+    });
+    let trim = edits
+        .iter()
+        .position(|e| matches!(e, ArrangeEdit::TrimStart { .. }));
+    assert!(
+        mode.is_some() && trim.is_some() && mode < trim,
+        "the mode first, then the front: {edits:?}"
+    );
+    assert_eq!(trims(&edits), -PPQN * 4);
 }
 
 fn drag_left(timeline: &mut Timeline, clips: &[ClipInfo], dx_ticks: Tick) -> Vec<ArrangeEdit> {

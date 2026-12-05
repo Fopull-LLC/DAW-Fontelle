@@ -58,6 +58,9 @@ fn pressables(layout: &WelcomeLayout) -> Vec<Rect> {
     if !layout.support_link.is_empty() {
         all.push(layout.support_link);
     }
+    if !layout.report_link.is_empty() {
+        all.push(layout.report_link);
+    }
     all.extend(layout.update_button);
     all.extend(layout.rows.iter().map(|row| row.frame));
     all
@@ -771,4 +774,26 @@ fn support_fontelle_sits_in_the_footer_beside_the_other_links() {
     let narrow = welcome_layout(Rect::new(0.0, 0.0, 520.0, 400.0), &metrics(), 3, false);
     let text_end = narrow.footer.x + 230.0;
     assert!(narrow.support_link.is_empty() || narrow.support_link.x >= text_end);
+}
+
+/// Board report #51 (Ty, 2026-12-03): *"this link
+/// (https://fopull.com/roadmap/fontelle/report) add to home page next to
+/// support and other links"*.
+#[test]
+fn report_an_issue_sits_in_the_footer_left_of_support() {
+    let layout = welcome_layout(window(), &metrics(), 3, false);
+    let link = layout.report_link;
+    assert!(!link.is_empty());
+    assert_eq!(link.y, layout.support_link.y, "on the footer's line");
+    assert!(
+        link.right() <= layout.support_link.x - 1.0,
+        "left of Support Fontelle"
+    );
+    let (x, y) = centre(link);
+    assert_eq!(welcome_hit(&layout, x, y), Some(WelcomeHit::ReportIssue));
+    assert_eq!(fontelle_ui::canvas::REPORT_LINK_LABEL, "Report an issue");
+    // Too narrow for it beside the company's line: it steps aside.
+    let narrow = welcome_layout(Rect::new(0.0, 0.0, 520.0, 400.0), &metrics(), 3, false);
+    let text_end = narrow.footer.x + 230.0;
+    assert!(narrow.report_link.is_empty() || narrow.report_link.x >= text_end);
 }

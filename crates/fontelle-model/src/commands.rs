@@ -4931,6 +4931,206 @@ impl Command for MoveMeterChange {
     }
 }
 
+/// What one bar holds in the way of a key: nothing, or a change to a key
+/// (which may itself be *no key*). Bar 0 always holds the song's own key.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum KeySlot {
+    Empty,
+    Key(Option<fontelle_types::KeyScale>),
+}
+
+fn key_slot_at(doc: &Project, bar: u32) -> KeySlot {
+    if bar == 0 {
+        return KeySlot::Key(doc.key.clone());
+    }
+    doc.key_changes
+        .iter()
+        .find(|c| c.bar == bar)
+        .map_or(KeySlot::Empty, |c| KeySlot::Key(c.key.clone()))
+}
+
+fn put_key_slot(doc: &mut Project, bar: u32, slot: &KeySlot) {
+    if bar == 0 {
+        if let KeySlot::Key(key) = slot {
+            doc.key = key.clone();
+        }
+        return;
+    }
+    doc.key_changes.retain(|c| c.bar != bar);
+    if let KeySlot::Key(key) = slot {
+        doc.key_changes
+            .push(fontelle_types::KeyChange::new(bar, key.clone()));
+        doc.key_changes.sort_by_key(|c| c.bar);
+    }
+}
+
+/// Sets the key from bar `bar` on (board report #59), or takes the change
+/// at that bar away. A change already on that bar is replaced, not doubled.
+/// Bar 0 is the song's own key ([`Project::key`]), which can be set — to no
+/// key, too — and never taken away.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SetKeyChange {
+    bar: u32,
+    to: KeySlot,
+    /// `None` until applied; then what that bar held.
+    previous: Option<KeySlot>,
+}
+
+impl SetKeyChange {
+    /// A change to `key` at `bar` — `None` for *no key from here*.
+    pub fn put(bar: u32, key: Option<fontelle_types::KeyScale>) -> Self {
+        Self {
+            bar,
+            to: KeySlot::Key(key),
+            previous: None,
+        }
+    }
+
+    /// The change at `bar` taken away.
+    pub fn remove(bar: u32) -> Self {
+        Self {
+            bar,
+            to: KeySlot::Empty,
+            previous: None,
+        }
+    }
+
+    fn slot(bar: u32, to: KeySlot) -> Self {
+        Self {
+            bar,
+            to,
+            previous: None,
+        }
+    }
+}
+
+impl Command for SetKeyChange {
+    fn to_edit(&self) -> crate::wire::Edit {
+        crate::wire::Edit::SetKeyChange(self.clone())
+    }
+
+    fn apply(&mut self, doc: &mut Project) -> Result<(), CommandError> {
+        if self.bar == 0 && self.to == KeySlot::Empty {
+            return Err(CommandError(
+                "bar 1's key is the song's own and cannot be taken away".into(),
+            ));
+        }
+        let previous = key_slot_at(doc, self.bar);
+        put_key_slot(doc, self.bar, &self.to);
+        self.previous.get_or_insert(previous);
+        Ok(())
+    }
+
+    fn invert(&self) -> Box<dyn Command> {
+        match &self.previous {
+            Some(previous) => Box::new(SetKeyChange::slot(self.bar, previous.clone())),
+            None => Box::new(NotApplied::new("changing the key")),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self.to {
+            KeySlot::Key(_) => "Change the key",
+            KeySlot::Empty => "Remove a key change",
+        }
+    }
+
+    fn merge_with(&mut self, _next: &dyn Command) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn memory_cost(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+/// Moves the key change at bar `from` to bar `to`, as a signature change
+/// moves. A change already at `to` is replaced by it, and one undo puts
+/// both back.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MoveKeyChange {
+    from: u32,
+    to: u32,
+    /// `None` until applied; then what `to` held.
+    displaced: Option<KeySlot>,
+}
+
+impl MoveKeyChange {
+    pub fn new(from: u32, to: u32) -> Self {
+        Self {
+            from,
+            to,
+            displaced: None,
+        }
+    }
+}
+
+impl Command for MoveKeyChange {
+    fn to_edit(&self) -> crate::wire::Edit {
+        crate::wire::Edit::MoveKeyChange(self.clone())
+    }
+
+    fn apply(&mut self, doc: &mut Project) -> Result<(), CommandError> {
+        if self.from == 0 || self.to == 0 {
+            return Err(CommandError(
+                "bar 1's key is the song's own and stays on bar 1".into(),
+            ));
+        }
+        let moving = match key_slot_at(doc, self.from) {
+            KeySlot::Empty => {
+                return Err(CommandError(format!(
+                    "there is no key change at bar {}",
+                    self.from + 1
+                )));
+            }
+            slot => slot,
+        };
+        if self.from == self.to {
+            self.displaced.get_or_insert(moving);
+            return Ok(());
+        }
+        let displaced = key_slot_at(doc, self.to);
+        put_key_slot(doc, self.from, &KeySlot::Empty);
+        put_key_slot(doc, self.to, &moving);
+        self.displaced.get_or_insert(displaced);
+        Ok(())
+    }
+
+    fn invert(&self) -> Box<dyn Command> {
+        match &self.displaced {
+            Some(displaced) if self.from != self.to => Box::new(Compound::new(
+                "Move the key change back",
+                vec![
+                    Box::new(MoveKeyChange::new(self.to, self.from)),
+                    Box::new(SetKeyChange::slot(self.to, displaced.clone())),
+                ],
+            )),
+            Some(_) => Box::new(Compound::new("Nothing moved", Vec::new())),
+            None => Box::new(NotApplied::new("moving the key change")),
+        }
+    }
+
+    fn label(&self) -> &str {
+        "Move a key change"
+    }
+
+    fn merge_with(&mut self, _next: &dyn Command) -> bool {
+        false
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn memory_cost(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
 // --- Importing -------------------------------------------------------------
 
 /// One part of a file being brought in: an instrument, a row, and its notes.
@@ -6173,10 +6373,10 @@ impl Command for SetClipLoop {
         {
             let phase = data.loop_phase.rem_euclid(period);
             let frames = match data.stretch {
-                fontelle_types::ClipStretch::Off => {
+                fontelle_types::ClipStretch::Off | fontelle_types::ClipStretch::IgnoreTempo => {
                     crate::trim::file_frames_over(tempo, data, clip.start, clip.start + phase)
                 }
-                fontelle_types::ClipStretch::Resample => {
+                fontelle_types::ClipStretch::Resample | fontelle_types::ClipStretch::Stretch => {
                     (phase as f64 / period as f64 * data.source_frames() as f64).round()
                         as fontelle_types::Sample
                 }
@@ -6548,8 +6748,18 @@ impl Command for ResizeClips {
 /// - a **repeating** one moves where in its cycle it begins
 ///   (`AudioClipData::loop_phase`), since it has no one place in the file.
 ///
-/// Audio only: a note clip has nowhere to keep the notes an edge dragged in
-/// would uncover.
+/// A **part** trims too (Ty, 2026-12-04: *"make it so you can do the same
+/// from the left as well"*): its notes move back by what the front moved,
+/// so each stays where it was in the song, and those the edge passed sit at
+/// ticks before the clip's zero — kept, and not played
+/// (`fontelle_sequencer::compile`), the way a note past the end is. A looping
+/// part's pattern turns round by the same amount instead, so the passes go
+/// on sounding where they did. A prefab's instance is refused: its notes
+/// are every instance's, and moving them would move all of them.
+///
+/// And a **stretched** take's front stretches it, the end held still and the
+/// whole take kept — the right edge's rule for a clip that follows its
+/// block, mirrored; there is no start of the take for it to stop at.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TrimClipStart {
     clip: ClipId,
@@ -6568,6 +6778,39 @@ impl TrimClipStart {
     }
 }
 
+impl TrimClipStart {
+    /// The front of a part: moved by `tick_delta`, never before the song or
+    /// within [`MIN_CLIP_LENGTH`] of the end, its notes moved back by as much.
+    fn trim_part(&mut self, doc: &mut Project, original: Clip) -> Result<(), CommandError> {
+        let end = original.start + original.length;
+        let front = (original.start + self.tick_delta)
+            .max(0)
+            .min((end - MIN_CLIP_LENGTH).max(original.start));
+        let moved = front - original.start;
+        let mut clip = original.clone();
+        if let ClipSource::Notes(data) = &mut clip.source {
+            let period = original.loop_length.filter(|p| *p > 0);
+            for note in data.notes.values_mut() {
+                note.start = match period {
+                    // Inside the pattern a note keeps its place; the pattern
+                    // turns, so each pass sounds where it did.
+                    Some(period) if (0..period).contains(&note.start) => {
+                        (note.start - moved).rem_euclid(period)
+                    }
+                    _ => note.start - moved,
+                };
+            }
+        }
+        clip.start = front;
+        clip.length = end - front;
+        self.previous.get_or_insert(original);
+        doc.clips
+            .get_mut(self.clip)
+            .map(|slot| *slot = clip)
+            .ok_or_else(|| no_clip(self.clip))
+    }
+}
+
 impl Command for TrimClipStart {
     fn to_edit(&self) -> crate::wire::Edit {
         crate::wire::Edit::TrimClipStart(self.clone())
@@ -6577,10 +6820,23 @@ impl Command for TrimClipStart {
         let Some(original) = doc.clips.get(self.clip).cloned() else {
             return Err(no_clip(self.clip));
         };
-        if !matches!(original.source, ClipSource::Audio(_)) {
-            return Err(CommandError(
-                "only an audio clip's front can be trimmed".into(),
-            ));
+        match &original.source {
+            ClipSource::Audio(_) => {}
+            ClipSource::Notes(_) if original.prefab_link.is_none() => {
+                return self.trim_part(doc, original);
+            }
+            ClipSource::Notes(_) => {
+                return Err(CommandError(
+                    "a prefab's front cannot be trimmed: its notes are every instance's — \
+                     make this one unique first"
+                        .into(),
+                ));
+            }
+            ClipSource::Automation(_) => {
+                return Err(CommandError(
+                    "an automation clip's front cannot be trimmed".into(),
+                ));
+            }
         }
         let tempo = &doc.tempo_map;
         let front = crate::trim::clamp_front(
@@ -6594,7 +6850,10 @@ impl Command for TrimClipStart {
         let window = crate::trim::is_window(&original);
         let repeats = crate::trim::repeats(&original);
         if let ClipSource::Audio(data) = &mut clip.source {
-            if repeats {
+            if data.stretch.follows_block() && !repeats {
+                // Stretched from the front: the take is untouched and fills
+                // the new block, as it does when the right edge moves.
+            } else if repeats {
                 data.loop_phase += moved;
                 if let Some(period) = original.loop_length.filter(|p| *p > 0) {
                     data.loop_phase = data.loop_phase.rem_euclid(period);
@@ -7453,6 +7712,13 @@ pub struct SetNumber {
     value: f64,
     previous: Option<f64>,
     label: String,
+    /// The takes a tempo change pinned to the tempo they were heard at, so
+    /// its undo can take the pins away again and the song is what it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned: Vec<fontelle_types::ClipId>,
+    /// On an undo of a tempo change: the takes whose pins it takes away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unpin: Vec<fontelle_types::ClipId>,
 }
 
 impl SetNumber {
@@ -7475,6 +7741,8 @@ impl SetNumber {
             target,
             value,
             previous: None,
+            pinned: Vec::new(),
+            unpin: Vec::new(),
         }
     }
 }
@@ -7517,6 +7785,37 @@ impl Command for SetNumber {
                 std::mem::replace(&mut channel.gain_db, self.value as f32) as f64
             }
             NumberTarget::Tempo => {
+                // Every clip at its own speed that has not said which tempo
+                // it belongs to belongs to the one it is heard at now: pinned
+                // before the box moves, so it follows the song from here
+                // rather than playing at its file's rate against new bars
+                // (Ty, 2026-12-04: *"change the tempo and make sure
+                // everything lines up right"*). Harmless to an undo: put
+                // back, the box is the tempo each was pinned at.
+                let before = doc.tempo_map.clone();
+                if self.unpin.is_empty() {
+                    let first = self.previous.is_none();
+                    for (id, clip) in doc.clips.iter_mut() {
+                        let start = clip.start;
+                        if let ClipSource::Audio(data) = &mut clip.source
+                            && data.stretch == fontelle_types::ClipStretch::Off
+                            && data.tempo.is_none()
+                        {
+                            data.tempo = Some(before.tempo_at(start));
+                            if first {
+                                self.pinned.push(id);
+                            }
+                        }
+                    }
+                } else {
+                    for id in &self.unpin {
+                        if let Some(clip) = doc.clips.get_mut(*id)
+                            && let ClipSource::Audio(data) = &mut clip.source
+                        {
+                            data.tempo = None;
+                        }
+                    }
+                }
                 let previous = doc.tempo_map.tempo_at(0);
                 let mut segments = doc.tempo_map.segments().to_vec();
                 segments[0].bpm = self.value;
@@ -7542,7 +7841,10 @@ impl Command for SetNumber {
 
     fn invert(&self) -> Box<dyn Command> {
         match self.previous {
-            Some(previous) => Box::new(SetNumber::new(self.target, previous)),
+            Some(previous) => Box::new(SetNumber {
+                unpin: self.pinned.clone(),
+                ..SetNumber::new(self.target, previous)
+            }),
             None => Box::new(NotApplied::new("setting a value")),
         }
     }
@@ -10337,6 +10639,15 @@ impl Command for ApplyPreset {
                         ) = (&mut config, &slot.config)
                         {
                             new.study = held.study;
+                        }
+                        // Nor is a Master's measure of the song: a preset is
+                        // how it sounds, the measure is what the song is.
+                        if let (
+                            fontelle_types::EffectConfig::Master(new),
+                            fontelle_types::EffectConfig::Master(held),
+                        ) = (&mut config, &slot.config)
+                        {
+                            new.song = held.song;
                         }
                         slot.config = config;
                     }

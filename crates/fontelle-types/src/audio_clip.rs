@@ -217,21 +217,56 @@ pub enum ClipStretch {
     /// which makes it follow the tempo — and **moves its pitch with it**,
     /// because that is what varispeed is.
     ///
-    /// The mode a loop wants. A pitch-preserving stretch is a different thing
-    /// and a much larger one: it needs the stretch engine §3.3 puts in v2, and
-    /// offering it here as a third row that quietly resampled would be a lie
-    /// about what you were hearing.
+    /// The mode a loop wants when its pitch should go with the tempo.
     Resample,
+    /// The file fills its block exactly, as under `Resample` — so it follows
+    /// the tempo — and is **heard at its own pitch**: time comes from the
+    /// block, the pitch from the file (board report #60, Ty, 2026-12-03: *"an
+    /// option for time stretching with stretch mode not just off and
+    /// resample"*; 2026-12-04: *"i am trying to just stretch it without
+    /// having it repitch"*).
+    ///
+    /// Read in the same aligned grains a pitch move with the switch off is
+    /// (`grain_offset`, and the player's WSOLA slide), so it is that
+    /// shifter's sound: clean on most material, a little granular on a large
+    /// stretch of something sustained. The formant-preserving engine TDD
+    /// §3.3 defers to v2 would replace the reading, not the mode.
+    Stretch,
+    /// At its own speed and pitch, as `Off` is — and it stays there when the
+    /// song's tempo changes. Its front is on its bar like everything else;
+    /// from there it plays the way it was recorded, however fast the bars
+    /// go by. For a one-shot, a riser, a line of dialogue.
+    ///
+    /// Ty, 2026-12-04: *"there should be a setting in addition to off
+    /// stretch and resample called off + ignore tempo or something along
+    /// those lines that cleanly communicates what the setting does and gives
+    /// users that level of control"*. `Off` follows the tempo since that
+    /// day (`AudioClipData::tempo`); this is what `Off` was before it.
+    IgnoreTempo,
 }
 
 impl ClipStretch {
-    pub const ALL: [Self; 2] = [Self::Off, Self::Resample];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Stretch, Self::Resample, Self::IgnoreTempo];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Resample => "Resample",
+            Self::Stretch => "Stretch",
+            Self::IgnoreTempo => "Ignore tempo",
         }
+    }
+
+    /// Whether the file fills its block — either way of stretching.
+    pub fn follows_block(self) -> bool {
+        matches!(self, Self::Stretch | Self::Resample)
+    }
+
+    /// Whether the file plays at its own rate and the block is a window
+    /// onto it: `Off` and `IgnoreTempo`, which differ only in what a tempo
+    /// change does to it.
+    pub fn at_own_speed(self) -> bool {
+        !self.follows_block()
     }
 }
 
@@ -323,6 +358,18 @@ pub struct AudioClipData {
     /// cycle, and plays on from there. Zero for everything else.
     #[serde(default)]
     pub loop_phase: Tick,
+    /// The tempo a clip at its own speed (`Off`) belongs to, in beats per
+    /// minute: at that tempo it plays exactly as the file does, and at any
+    /// other it is stretched by the difference — its pitch kept — so every
+    /// beat in it stays on its beat in the song (Ty, 2026-12-04: *"change
+    /// the tempo and make sure everything lines up right to fit the new
+    /// tempo similar to how fl just automatically restretches everything"*).
+    ///
+    /// `None` is the tempo box's at the clip's start, which is what every
+    /// clip written before this field was made at; a change of the box pins
+    /// it first (`SetNumber` on the tempo), so the clip follows from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<f64>,
 }
 
 impl AudioClipData {
@@ -353,6 +400,7 @@ impl AudioClipData {
             stretch: ClipStretch::Off,
             file_frames: frames.max(0),
             loop_phase: 0,
+            tempo: None,
         }
     }
 
@@ -411,7 +459,8 @@ impl AudioClipData {
     pub fn time_rate(&self) -> f64 {
         let speed = self.speed.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED);
         match self.stretch {
-            ClipStretch::Off => speed,
+            // `Stretch` is `Off` here: its pitch is a pitch, not a speed.
+            ClipStretch::Off | ClipStretch::Stretch | ClipStretch::IgnoreTempo => speed,
             ClipStretch::Resample => {
                 (speed * self.pitch_ratio()).clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
             }
@@ -429,7 +478,9 @@ impl AudioClipData {
     /// [`grain_offset`](Self::grain_offset).
     pub fn read_rate(&self) -> f64 {
         match self.stretch {
-            ClipStretch::Off => self.pitch_ratio().clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED),
+            ClipStretch::Off | ClipStretch::Stretch | ClipStretch::IgnoreTempo => {
+                self.pitch_ratio().clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+            }
             ClipStretch::Resample => self.time_rate(),
         }
     }
@@ -471,7 +522,26 @@ impl AudioClipData {
     /// large shift, which is an honest sound for a v1 shifter and a *pure
     /// Rust* one (TDD §3.3 defers the formant-preserving engine to v2).
     pub fn grain_offset(&self, position: f64, anchor: f64) -> f64 {
-        anchor * self.time_rate() + (position - anchor) * self.read_rate()
+        self.grain_offset_heard(position, anchor, 1.0)
+    }
+
+    /// [`grain_offset`](Self::grain_offset) with the heard rate scaled by
+    /// `heard` — the [`heard_scale`](Self::heard_scale) of a `Stretch` clip,
+    /// whose grains read at the file's own rate while time fills the block.
+    pub fn grain_offset_heard(&self, position: f64, anchor: f64, heard: f64) -> f64 {
+        anchor * self.time_rate() + (position - anchor) * self.read_rate() * heard
+    }
+
+    /// How much faster than a clip frame a `Stretch` clip's grains read:
+    /// the file's own rate against the block-filling `ratio`
+    /// ([`read_ratio`](Self::read_ratio)), so what is heard keeps the file's
+    /// pitch however long the block is. One for every other mode, and for a
+    /// clip with no block to fill.
+    pub fn heard_scale(&self, file_rate: u32, device_rate: f64, ratio: f64) -> f64 {
+        if self.stretch != ClipStretch::Stretch || ratio <= 0.0 || !ratio.is_finite() {
+            return 1.0;
+        }
+        (f64::from(file_rate.max(1)) / device_rate.max(1.0)) / ratio
     }
 
     /// How far apart grains are anchored, in clip frames — about twenty
@@ -511,8 +581,10 @@ impl AudioClipData {
     /// silence, which is the only honest answer and is never a division by it.
     pub fn read_ratio(&self, file_rate: u32, device_rate: f64, span: Sample) -> f64 {
         match self.stretch {
-            ClipStretch::Off => f64::from(file_rate.max(1)) / device_rate.max(1.0),
-            ClipStretch::Resample => {
+            ClipStretch::Off | ClipStretch::IgnoreTempo => {
+                f64::from(file_rate.max(1)) / device_rate.max(1.0)
+            }
+            ClipStretch::Resample | ClipStretch::Stretch => {
                 let frames = self.source_frames();
                 if span <= 0 || frames <= 0 {
                     return 0.0;
@@ -649,10 +721,156 @@ pub struct AudioPlacement {
     /// compiled form of [`AudioClipData::loop_phase`]. Zero for a clip that
     /// begins where its content does.
     pub phase: Sample,
+    /// The clip's time map, where the tempo it is read at is not the even
+    /// one: `(position in the pass, reference position)` pairs in order,
+    /// both in song samples, from an implied `(0, 0)`, and carried on past
+    /// the last at its slope. The player reads the file at the reference
+    /// position where it would otherwise read at the position — so a clip
+    /// that follows its block reaches each tempo change's share of its file
+    /// at that change, and a clip at its own speed is read as if at the
+    /// tempo it belongs to ([`AudioClipData::tempo`]). Empty is the even
+    /// read (board report #60: *"they do not change their stretching in real
+    /// time to reflect the tempo like fl studio does"*).
+    pub warp: Vec<(Sample, f64)>,
+    /// A **repeating** clip's beat clock: `(song samples from the block's
+    /// front, beat position)` pairs in order from an implied `(0, 0)`, the
+    /// beat position counted in samples at the tempo of the block's front —
+    /// so [`repeat`](Self::repeat) and [`phase`](Self::phase), which are in
+    /// the same units, are lengths in **beats**. Empty where the tempo does
+    /// not change inside the block, and then a beat position is a song
+    /// sample.
+    ///
+    /// Ty, 2026-12-04: *"looped clips should handle [a tempo automation]
+    /// fine how the user would expect it to"*. A pass measured in song
+    /// samples kept the length it had at the block's front; under a lane
+    /// slowing the song every bar grew and the passes did not, so a one-bar
+    /// drum loop drifted off its bars. Wrapped on this clock, pass five
+    /// starts on bar five whatever the tempo did in between.
+    pub beats: Vec<(Sample, f64)>,
+    /// A lane on the clip's gain, compiled: `(song sample, linear gain)` in
+    /// order, read between points in a straight line and held past the
+    /// ends. Empty is no lane — the knob's value stands (board report #54).
+    pub gain_curve: Vec<(Sample, f32)>,
+    /// The same for its pan, -1 (left) to 1 (right).
+    pub pan_curve: Vec<(Sample, f32)>,
     pub data: AudioClipData,
 }
 
+/// A piecewise-linear map from an implied `(0, 0)` through `points`, carried
+/// past the last at its slope: the value at `x`, and the slope there.
+fn map_at(points: &[(Sample, f64)], x: f64) -> (f64, f64) {
+    let mut from = (0.0, 0.0);
+    let mut slope = 1.0;
+    for &(at, to) in points {
+        let at = at as f64;
+        slope = (to - from.1) / (at - from.0).max(1.0);
+        if x < at {
+            return (from.1 + slope * (x - from.0), slope);
+        }
+        from = (at, to);
+    }
+    (from.1 + slope * (x - from.0), slope)
+}
+
+/// `curve` read at `at`: a straight line between points, held past either
+/// end. `None` for no curve.
+fn curve_at(curve: &[(Sample, f32)], at: Sample) -> Option<f32> {
+    let (first, last) = (curve.first()?, curve.last()?);
+    if at <= first.0 {
+        return Some(first.1);
+    }
+    if at >= last.0 {
+        return Some(last.1);
+    }
+    let i = curve.partition_point(|p| p.0 <= at);
+    let (a, b) = (curve[i - 1], curve[i]);
+    let t = (at - a.0) as f64 / (b.0 - a.0).max(1) as f64;
+    Some(a.1 + (b.1 - a.1) * t as f32)
+}
+
 impl AudioPlacement {
+    /// How long one pass of its content lasts, in song samples: the repeat,
+    /// or the whole block.
+    pub fn pass(&self) -> Sample {
+        if self.repeat > 0 {
+            self.repeat
+        } else if self.beats.is_empty() {
+            self.frames()
+        } else {
+            self.beat_position(self.frames() as f64).round() as Sample
+        }
+    }
+
+    /// Where `offset` song samples from the block's front fall on its
+    /// [beat clock](Self::beats).
+    pub fn beat_position(&self, offset: f64) -> f64 {
+        if self.beats.is_empty() {
+            offset
+        } else {
+            map_at(&self.beats, offset).0
+        }
+    }
+
+    /// How fast the beat clock runs at `offset`, against song time: one
+    /// at the tempo of the block's front, a half where the song is at half
+    /// that tempo.
+    pub fn beat_speed(&self, offset: f64) -> f64 {
+        if self.beats.is_empty() {
+            1.0
+        } else {
+            map_at(&self.beats, offset).1
+        }
+    }
+
+    /// Where the file is read for `position` samples into a pass, as a
+    /// position at the even rate — the [`warp`](Self::warp) read, or
+    /// `position` itself without one.
+    pub fn reference_position(&self, position: Sample) -> f64 {
+        self.reference_at(position as f64)
+    }
+
+    /// [`reference_position`](Self::reference_position) between samples.
+    pub fn reference_at(&self, position: f64) -> f64 {
+        if self.warp.is_empty() {
+            position
+        } else {
+            map_at(&self.warp, position).0
+        }
+    }
+
+    /// How far through one pass of its file a clip is at `position`, 0..1
+    /// for a clip that follows its block.
+    pub fn content_fraction(&self, position: Sample) -> f64 {
+        self.reference_position(position) / self.pass().max(1) as f64
+    }
+
+    /// How fast the reference moves at `position`: above one where the clip
+    /// is gone through faster than the even rate, below where slower. One
+    /// without a warp.
+    pub fn warp_speed(&self, position: Sample) -> f64 {
+        self.warp_speed_at(position as f64)
+    }
+
+    /// [`warp_speed`](Self::warp_speed) between samples.
+    pub fn warp_speed_at(&self, position: f64) -> f64 {
+        if self.warp.is_empty() {
+            1.0
+        } else {
+            map_at(&self.warp, position).1
+        }
+    }
+
+    /// The gain a lane on the clip asks for at song sample `at`, or `None`
+    /// with no lane.
+    pub fn gain_at(&self, at: Sample) -> Option<f32> {
+        curve_at(&self.gain_curve, at)
+    }
+
+    /// The pan a lane on the clip asks for at song sample `at`, or `None`.
+    pub fn pan_at(&self, at: Sample) -> Option<f32> {
+        curve_at(&self.pan_curve, at)
+    }
+
     /// How long it sounds for.
     pub fn frames(&self) -> Sample {
         (self.range.end - self.range.start).max(0)
@@ -702,12 +920,31 @@ impl AudioPlacement {
     /// of the clip is this"* has one answer that the waveform and the sound can
     /// both be measured against.
     pub fn position(&self, at: Sample) -> Option<Sample> {
+        if self.beats.is_empty() {
+            if at < self.range.start || at >= self.range.end {
+                return None;
+            }
+            let offset = at - self.range.start + self.phase;
+            return Some(if self.repeat > 0 {
+                offset.rem_euclid(self.repeat)
+            } else {
+                offset
+            });
+        }
+        self.position_at(at).map(|p| p.floor() as Sample)
+    }
+
+    /// [`position`](Self::position) between samples: where a repeating
+    /// clip's [beat clock](Self::beats) puts song sample `at` in its pass.
+    /// The player reads this rather than the whole sample, because under a
+    /// changing tempo the pass moves at a rate that is not one.
+    pub fn position_at(&self, at: Sample) -> Option<f64> {
         if at < self.range.start || at >= self.range.end {
             return None;
         }
-        let offset = at - self.range.start + self.phase;
+        let offset = self.beat_position((at - self.range.start) as f64) + self.phase as f64;
         Some(if self.repeat > 0 {
-            offset.rem_euclid(self.repeat)
+            offset.rem_euclid(self.repeat as f64)
         } else {
             offset
         })

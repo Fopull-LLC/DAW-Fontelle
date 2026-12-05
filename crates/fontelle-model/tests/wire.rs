@@ -145,6 +145,11 @@ fn a_studio() -> Studio {
     let mut project = Project::new("wire");
     // A signature change for `MoveMeterChange` to move.
     project.meter_changes = vec![fontelle_types::MeterChange::new(3, 5, 8)];
+    // And a key change for `MoveKeyChange`.
+    project.key_changes = vec![fontelle_types::KeyChange::new(
+        3,
+        Some(fontelle_types::KeyScale::new(2, "minor")),
+    )];
     let master = project.mixer.master.unwrap();
     let part = applied(AddMixerTrack::new("Part"), &mut project)
         .track()
@@ -782,6 +787,21 @@ fn every_command() -> Vec<(&'static str, Make)> {
             ))))
         }),
         ("SetKey none", |_| Box::new(SetKey::new(None))),
+        ("SetKeyChange", |_| {
+            Box::new(fontelle_model::SetKeyChange::put(
+                5,
+                Some(fontelle_types::KeyScale::new(9, "dorian")),
+            ))
+        }),
+        ("SetKeyChange no key", |_| {
+            Box::new(fontelle_model::SetKeyChange::put(6, None))
+        }),
+        ("SetKeyChange remove", |_| {
+            Box::new(fontelle_model::SetKeyChange::remove(3))
+        }),
+        ("MoveKeyChange", |_| {
+            Box::new(fontelle_model::MoveKeyChange::new(3, 7))
+        }),
         ("SetNoteKeys", |s| {
             Box::new(SetNoteKeys::new(
                 s.notes_clip,

@@ -283,6 +283,30 @@ impl KeyScale {
     }
 }
 
+/// Where the key changes (board report #59, Ty, 2026-12-03: *"a marker
+/// system for key changes similar to the time signature changing
+/// markers"*): from bar `bar` (counted from 0) until the next change, the
+/// song is in `key` — or, with `None`, in no key at all, a free section in a
+/// song that is otherwise in one. The song's own key holds before the first.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct KeyChange {
+    pub bar: u32,
+    pub key: Option<KeyScale>,
+}
+
+impl KeyChange {
+    pub fn new(bar: u32, key: Option<KeyScale>) -> Self {
+        Self { bar, key }
+    }
+
+    /// What its flag says: the key, or "no key".
+    pub fn label(&self) -> String {
+        self.key
+            .as_ref()
+            .map_or_else(|| "no key".to_string(), KeyScale::label)
+    }
+}
+
 /// The nearest MIDI key to `key` whose pitch class is in `mask`: as little
 /// movement as possible, and **down** on a tie — the same way every time, so
 /// a phrase fitted twice does not wander. Never off the keyboard. An empty

@@ -540,6 +540,10 @@ pub struct Step<'a> {
     pub reset: bool,
     /// False means fill `frames` frames with silence and run no nodes.
     pub process: bool,
+    /// Ramp this step up from silence: it starts where a seek jumped to.
+    pub fade_in: bool,
+    /// Ramp this step down to silence: a seek jumps at the next one.
+    pub fade_out: bool,
 }
 
 /// The RT half of the transport: the piece that turns "what does `Transport`
@@ -559,7 +563,24 @@ pub struct TransportReader {
     event_cursor: usize,
     seen_seek: u64,
     processing: bool,
+    /// A seek asked for while playing and not yet made — the newest wins.
+    pending_seek: Option<Sample>,
+    /// Frames played since the last jump while playing.
+    since_seek: usize,
+    /// The last step faded out ahead of a jump: the next one makes it.
+    jumping: bool,
 }
+
+/// While playing, a seek lands at most this often, in frames — about 43 ms
+/// at 48 kHz (board report #62: *"weird piercing screeching sound when
+/// dragging time bar in large projects"*). A drag along the time bar seeks
+/// on every pointer move; made every block, a slow drag replays the same
+/// few milliseconds as a tone at the block rate.
+pub const SEEK_SPACING_FRAMES: usize = 2_048;
+
+/// The fade out before a jump while playing, and the fade in after it, in
+/// frames: long enough that cutting every voice mid-wave is not a click.
+pub const SEEK_FADE_FRAMES: usize = 128;
 
 impl TransportReader {
     pub fn new() -> Self {
@@ -568,6 +589,9 @@ impl TransportReader {
             event_cursor: 0,
             seen_seek: 0,
             processing: false,
+            pending_seek: None,
+            since_seek: SEEK_SPACING_FRAMES,
+            jumping: false,
         }
     }
 
@@ -612,14 +636,30 @@ impl TransportReader {
         let mut reset = false;
 
         // A seek is applied whether or not the transport is running: moving
-        // the playhead while stopped is what cueing up a section *is*.
+        // the playhead while stopped is what cueing up a section *is*. While
+        // playing it is spaced out and faded (`SEEK_SPACING_FRAMES`).
         if let Some(target) = transport.take_seek(&mut self.seen_seek) {
-            self.position = target.max(0);
-            self.event_cursor = timeline.cursor_at(self.position);
-            reset = true;
+            self.pending_seek = Some(target.max(0));
         }
-
         let process = state.is_processing();
+        let (mut fade_in, mut fade_out) = (false, false);
+        let playing_on = process && self.processing;
+        if let Some(target) = self.pending_seek {
+            if !playing_on || self.jumping {
+                // Stopped, just starting, or the fade out is done: jump.
+                self.position = target;
+                self.event_cursor = timeline.cursor_at(self.position);
+                self.pending_seek = None;
+                self.since_seek = 0;
+                reset = true;
+                fade_in = playing_on;
+                self.jumping = false;
+            } else if self.since_seek >= SEEK_SPACING_FRAMES {
+                // First a fade out where it is; the jump is the next step.
+                fade_out = true;
+                self.jumping = true;
+            }
+        }
         // The transition, not the state: resetting the graph on every idle
         // block is exactly the per-block work stopping was meant to avoid.
         if self.processing && !process {
@@ -658,6 +698,8 @@ impl TransportReader {
                     snapshot,
                     reset,
                     process: true,
+                    fade_in: false,
+                    fade_out: false,
                 };
             }
             return Step {
@@ -673,10 +715,17 @@ impl TransportReader {
                 snapshot,
                 reset,
                 process: false,
+                fade_in: false,
+                fade_out: false,
             };
         }
 
         let frames = frames_remaining.min(max_block).max(1);
+        let frames = if fade_out {
+            frames.min(SEEK_FADE_FRAMES)
+        } else {
+            frames
+        };
 
         // **The count-in.** The graph runs — the click is a node, and so is
         // whatever the input is being monitored through — but the playhead
@@ -710,6 +759,8 @@ impl TransportReader {
                 },
                 reset,
                 process: true,
+                fade_in,
+                fade_out,
             };
         }
 
@@ -743,6 +794,7 @@ impl TransportReader {
         let events = timeline.events_for_block(&mut self.event_cursor, range.clone());
         self.position = range.end;
         transport.publish_position(self.position);
+        self.since_seek = self.since_seek.saturating_add(frames);
 
         Step {
             frames,
@@ -770,6 +822,8 @@ impl TransportReader {
             audio: &timeline.audio,
             reset,
             process: true,
+            fade_in,
+            fade_out,
         }
     }
 }
@@ -995,6 +1049,10 @@ mod tests {
         }
 
         transport.seek(0);
+        // While playing a jump is faded out first (`scrub_tests`), and made
+        // on the step after.
+        let out = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        assert!(out.fade_out);
         let step = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
         assert_eq!(step.range.start, 0);
         assert_eq!(step.events.len(), 1, "the event at 0 plays again");
@@ -1276,5 +1334,106 @@ mod audition_tests {
 
         let step = reader.next_step(&transport, &timeline, BLOCK, BLOCK, true);
         assert_eq!(step.range, 0..BLOCK as Sample, "ordinary playback");
+    }
+}
+
+/// Board report #62 (Ty, 2026-12-03): *"weird piercing screeching sound when
+/// dragging time bar in large projects"*. A drag along the time bar seeks
+/// every pointer move; applied every block, a slow drag replays the same few
+/// milliseconds over and over — a tone at the block rate — and every jump
+/// cuts every voice mid-wave. So while playing a seek lands at most once per
+/// [`SEEK_SPACING_FRAMES`], the newest wins, and each jump is a fade out
+/// at the old place and a fade in at the new.
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+    use fontelle_types::CompiledTimeline;
+
+    const BLOCK: usize = 128;
+
+    fn playing() -> Transport {
+        let transport = Transport::new();
+        transport.set_state(TransportState::Playing);
+        transport
+    }
+
+    #[test]
+    fn a_drag_of_seeks_while_playing_jumps_at_most_once_per_spacing() {
+        let transport = playing();
+        let timeline = CompiledTimeline::empty();
+        let mut reader = TransportReader::new();
+        reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        let (mut resets, mut frames) = (0, 0);
+        let mut last = 0;
+        for i in 0..400 {
+            last = 48_000 + i * 10;
+            transport.seek(last);
+            let step = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+            resets += usize::from(step.reset);
+            frames += step.frames;
+        }
+        let allowed = frames / SEEK_SPACING_FRAMES + 2;
+        assert!(
+            resets <= allowed,
+            "{resets} jumps in {frames} frames; at most {allowed}"
+        );
+        assert!(resets > 1, "the drag is still followed");
+        // The drag stops: the place last asked for is where it lands.
+        for _ in 0..(SEEK_SPACING_FRAMES / BLOCK + 4) {
+            reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        }
+        assert!(
+            transport.position_sample() >= last,
+            "the last seek landed: at {} after asking for {last}",
+            transport.position_sample()
+        );
+    }
+
+    #[test]
+    fn a_jump_while_playing_fades_out_where_it_was_and_in_where_it_lands() {
+        let transport = playing();
+        let timeline = CompiledTimeline::empty();
+        let mut reader = TransportReader::new();
+        for _ in 0..40 {
+            reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        }
+        let was = reader.position();
+        transport.seek(96_000);
+        let out = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        assert!(
+            out.process && out.fade_out && !out.reset,
+            "first a fade out"
+        );
+        assert_eq!(out.range.start, was, "at the old place");
+        assert!(out.frames <= SEEK_FADE_FRAMES);
+        let back = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        assert!(
+            back.reset && back.fade_in && !back.fade_out,
+            "then the jump, faded in"
+        );
+        assert_eq!(back.range.start, 96_000);
+        let on = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        assert!(
+            !on.fade_in && !on.fade_out && !on.reset,
+            "then plain playback"
+        );
+    }
+
+    #[test]
+    fn a_seek_while_stopped_lands_at_once() {
+        let transport = Transport::new();
+        let timeline = CompiledTimeline::empty();
+        let mut reader = TransportReader::new();
+        transport.seek(1_000);
+        let step = reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        assert!(!step.fade_out);
+        assert_eq!(transport.position_sample(), 1_000);
+        transport.seek(2_000);
+        reader.next_step(&transport, &timeline, BLOCK, BLOCK, false);
+        assert_eq!(
+            transport.position_sample(),
+            2_000,
+            "cueing is never held back"
+        );
     }
 }

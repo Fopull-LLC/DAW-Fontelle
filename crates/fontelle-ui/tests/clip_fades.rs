@@ -275,12 +275,19 @@ fn a_fades_node_is_hit_before_the_body() {
 }
 
 #[test]
-fn a_note_blocks_corners_are_still_its_body() {
+fn a_note_blocks_corners_are_never_a_fade() {
+    // A part has no fades. Its top-left corner is its front grip since parts
+    // trim from the front (2026-12-04, *"left-edge clip drags"*), and is
+    // never a fade's corner.
     let clip = a_clip(ClipKind::Notes, 0.0, 0.0);
     let clips = vec![clip.clone()];
     let block = block_of(&clip);
     assert_eq!(
         hit(&clips, block.x + 2.0, block.y + 2.0),
+        TimelineHit::Clip(clip.id, ClipPart::LeftEdge)
+    );
+    assert_eq!(
+        hit(&clips, block.x + block.width / 2.0, block.y + 2.0),
         TimelineHit::Clip(clip.id, ClipPart::Body)
     );
 }
@@ -706,4 +713,77 @@ fn a_fade_reads_in_seconds_of_the_file() {
     // A short one reads in milliseconds, as a fade this short is spoken of.
     clip.audio.fade_out = 0.01;
     assert_eq!(fade_caption(&clip, FadeEnd::Out), "fade out 80 ms");
+}
+
+// --------------------------------------------- several clips at once (#57) ---
+
+/// `n` clips of `kind` with ids of their own — `a_clip` makes every one
+/// from a fresh arena, so they would all share one.
+fn distinct(kinds: &[ClipKind]) -> Vec<ClipInfo> {
+    let mut arena: Arena<ClipId, ()> = Arena::default();
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(lane, kind)| {
+            let mut clip = a_clip(*kind, 0.0, 0.0);
+            clip.id = arena.insert(());
+            clip.lane = lane;
+            clip
+        })
+        .collect()
+}
+
+/// Board report #57 (Ty, 2026-12-03): *"when having multiple audio clips
+/// selected and then you edit a clip fade, that clip fade applies to every
+/// highlighted clip"*. The same fade **in time** on each — a shorter clip
+/// takes a bigger share of itself.
+#[test]
+fn a_fade_dragged_on_one_of_several_selected_clips_fades_them_all_alike() {
+    let made = distinct(&[ClipKind::Audio, ClipKind::Audio, ClipKind::Notes]);
+    let (a, mut b, notes) = (made[0].clone(), made[1].clone(), made[2].clone());
+    b.length = BAR;
+    let clips = vec![a.clone(), b.clone(), notes.clone()];
+    let mut timeline = Timeline::new(view());
+    timeline.select(vec![a.id, b.id, notes.id]);
+    let block = block_of(&a);
+    let (x, y) = centre(fade_anatomy(block, &a).unwrap().handle_in);
+    press_at(&mut timeline, &clips, x, y);
+    assert_eq!(
+        timeline.selection().len(),
+        3,
+        "the press kept the selection"
+    );
+    let edits = drag_to(&mut timeline, &clips, block.x + block.width * 0.25, y);
+    let [ArrangeEdit::SetFades { end, fades }] = &edits[..] else {
+        panic!("asked for {edits:?}");
+    };
+    assert_eq!(*end, FadeEnd::In);
+    assert_eq!(
+        fades.len(),
+        2,
+        "both audio clips, not the note clip: {fades:?}"
+    );
+    let of = |id| fades.iter().find(|(c, _)| *c == id).unwrap().1;
+    assert!((of(a.id) - 0.25).abs() < 0.01, "{fades:?}");
+    assert!(
+        (of(b.id) - 0.5).abs() < 0.01,
+        "half as long, twice the share: {fades:?}"
+    );
+}
+
+#[test]
+fn a_fade_on_a_clip_outside_the_selection_is_that_clips_alone() {
+    let made = distinct(&[ClipKind::Audio, ClipKind::Audio]);
+    let (a, b) = (made[0].clone(), made[1].clone());
+    let clips = vec![a.clone(), b.clone()];
+    let mut timeline = Timeline::new(view());
+    timeline.select(vec![b.id]);
+    let block = block_of(&a);
+    let (x, y) = centre(fade_anatomy(block, &a).unwrap().handle_in);
+    press_at(&mut timeline, &clips, x, y);
+    let edits = drag_to(&mut timeline, &clips, block.x + block.width * 0.25, y);
+    assert!(
+        matches!(edits[..], [ArrangeEdit::SetFade { clip, .. }] if clip == a.id),
+        "{edits:?}"
+    );
 }

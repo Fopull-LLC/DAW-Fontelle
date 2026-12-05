@@ -272,6 +272,11 @@ fn seeking_back_to_the_start_replays_the_piece_identically() {
     }
 
     transport.seek(0);
+    // While playing, a seek first fades out where it is and jumps on the
+    // step after (board report #62, the scrub screech): that short step is
+    // still the old place, so it is not part of the replay.
+    let mut fade = Vec::new();
+    render_one_block(&mut reader, &transport, &timeline, &mut graph, &mut fade);
     let mut second = Vec::new();
     for _ in 0..24 {
         render_one_block(&mut reader, &transport, &timeline, &mut graph, &mut second);

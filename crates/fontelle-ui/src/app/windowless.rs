@@ -142,10 +142,30 @@ impl Windowless {
         let until = std::time::Instant::now() + time;
         while std::time::Instant::now() < until {
             self.settle();
+            // What the live loop does every pass: a job beside the window
+            // (a bounce, a measure) is looked in on and, once done, landed.
+            self.app.poll_job();
+            // And turns the automated knobs to the playhead, as `tick` does.
+            self.app.follow_automation(false);
+            self.app.follow_interface_scale();
             self.app.tick_hover_hear();
             self.app.settle_audition();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// The window resized to `width`×`height` pixels on a display at
+    /// `device` scale, as the compositor says it — the interface scale is
+    /// put on top, as it is for a real window.
+    pub fn resize_physical(&mut self, width: u32, height: u32, device: f64) {
+        self.app.windowless_surface = Some((width, height, device));
+        self.app
+            .resize(width, height, device * self.app.interface_zoom);
+    }
+
+    /// How large the window is in its own points.
+    pub fn window_points(&self) -> (f32, f32) {
+        (self.app.layout.window.width, self.app.layout.window.height)
     }
 
     /// Which tab of the voicebanks page is open, if it is.
@@ -264,6 +284,22 @@ impl Windowless {
         self.app.meter_selected
     }
 
+    /// The key change chosen on the ruler, by its bar.
+    pub fn key_selected(&self) -> Option<u32> {
+        self.app.key_selected
+    }
+
+    /// The key change flags on the arrangement's ruler, by bar.
+    pub fn key_flags(&self) -> Vec<(u32, Rect)> {
+        crate::canvas::key_flags(
+            &self.app.timeline.view,
+            self.app.timeline_layout.grid,
+            self.app.timeline_layout.ruler,
+            &self.app.meter,
+            &self.app.key_changes,
+        )
+    }
+
     /// Row `lane`'s header on the arrangement.
     pub fn lane_header(&self, lane: usize) -> Rect {
         let top =
@@ -365,9 +401,7 @@ impl Windowless {
     /// `strip`, as its window is sized when it opens.
     pub fn effect_window_size(&mut self, strip: usize, slot: usize) -> (u32, u32) {
         self.app.open_insert(strip, slot);
-        self.app
-            .knob_grid_size()
-            .unwrap_or_else(|| EditorKind::Effect.default_size())
+        self.app.editor_open_size(EditorKind::Effect).0
     }
 
     /// Insert `slot` on `strip`, open in its window at `size` points.
@@ -381,9 +415,203 @@ impl Windowless {
         self.settle();
     }
 
-    /// A Master's loudness strip, where its window draws it.
-    pub fn master_meter_strip(&self) -> Option<Rect> {
-        (!self.app.master_meter_rect.is_empty()).then_some(self.app.master_meter_rect)
+    /// A Master's deck, where its window lays it — `None` on any other
+    /// effect.
+    pub fn master_deck(&self) -> Option<crate::canvas::MasterDeckLayout> {
+        self.app
+            .master_meter
+            .is_some()
+            .then(|| self.app.master_deck.clone())
+    }
+
+    /// A left click at `(x, y)` in the effect window.
+    pub fn click_effect_window(&mut self, x: f32, y: f32) {
+        self.app.editor_pointer_moved(EditorKind::Effect, x, y);
+        self.app
+            .editor_pressed(EditorKind::Effect, MouseButton::Left);
+        self.app.editor_released(EditorKind::Effect);
+        self.settle();
+    }
+
+    /// What an editor window of `kind` opens at for what it shows now, in
+    /// points — the size the real window is made at, and refitted to when
+    /// what it shows changes.
+    pub fn editor_open_size(&self, kind: EditorKind) -> (u32, u32) {
+        self.app.editor_open_size(kind).0
+    }
+
+    /// The least an editor window of `kind` may be dragged to, in points.
+    pub fn editor_minimum_size(&self, kind: EditorKind) -> (u32, u32) {
+        self.app.editor_open_size(kind).1
+    }
+
+    /// The controls of the open `kind` window that its body does not wholly
+    /// show — cut off at an edge or given no room at all — by name. Empty is
+    /// a window that shows everything in it.
+    pub fn editor_overflow(&self, kind: EditorKind) -> Vec<String> {
+        let Some(body) = self
+            .app
+            .windowless
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, body)| *body)
+        else {
+            return vec!["the window is not open".into()];
+        };
+        let outside = |r: &Rect| {
+            r.is_empty()
+                || r.x < body.x - 0.5
+                || r.y < body.y - 0.5
+                || r.right() > body.right() + 0.5
+                || r.bottom() > body.bottom() + 0.5
+        };
+        let cells = |layout: &crate::canvas::InstrumentLayout,
+                     view: Option<&crate::canvas::InstrumentView>| {
+            layout
+                .cells
+                .iter()
+                .filter(|(_, _, cell)| outside(cell))
+                .map(|(g, p, _)| {
+                    view.and_then(|v| v.groups.get(*g))
+                        .and_then(|group| group.params.get(*p))
+                        .map_or_else(|| format!("knob {g}/{p}"), |param| param.label.clone())
+                })
+                .collect::<Vec<String>>()
+        };
+        match kind {
+            EditorKind::AudioClip => self
+                .app
+                .audio_layout
+                .rows
+                .iter()
+                .filter(|(_, r)| outside(r))
+                .map(|(field, _)| format!("{field:?}"))
+                .collect(),
+            EditorKind::Effect
+                if self.app.tune.is_none()
+                    && self.app.notepad.is_none()
+                    && self.app.disgusting_beat.is_none()
+                    && self.app.eq.is_none() =>
+            {
+                cells(&self.app.insert_layout, self.app.insert_view.as_ref())
+            }
+            EditorKind::Instrument
+                if self.app.flopsynth.is_none() && self.app.singer_panel.is_none() =>
+            {
+                cells(&self.app.instrument_layout, self.app.instrument.as_ref())
+            }
+            // The designed windows — Flopsynth, DisgustingBeat, the corrector,
+            // the pad, the EQ's curve — are laid out to their design size,
+            // which is what they open at and the least they may be.
+            _ => Vec::new(),
+        }
+    }
+
+    /// The audio clip editor open on `clip` at `size` points.
+    pub fn open_audio_editor(&mut self, clip: fontelle_types::ClipId, size: (f32, f32)) {
+        self.app.open_audio_editor(clip);
+        let body = editor_window_layout(size.0, size.1, &self.app.options.theme.metrics).body;
+        self.app
+            .windowless
+            .retain(|(kind, _)| *kind != EditorKind::AudioClip);
+        self.app.windowless.push((EditorKind::AudioClip, body));
+        self.settle();
+    }
+
+    /// Where the audio clip editor draws `field`'s row.
+    pub fn audio_row(&self, field: crate::canvas::AudioField) -> Option<Rect> {
+        self.app
+            .audio_layout
+            .rows
+            .iter()
+            .find(|(f, r)| *f == field && !r.is_empty())
+            .map(|(_, r)| *r)
+    }
+
+    /// A left click at `(x, y)` in the audio clip editor.
+    pub fn click_audio_window(&mut self, x: f32, y: f32) {
+        self.app.editor_pointer_moved(EditorKind::AudioClip, x, y);
+        self.app
+            .editor_pressed(EditorKind::AudioClip, MouseButton::Left);
+        self.app.editor_released(EditorKind::AudioClip);
+        self.settle();
+    }
+
+    /// A right click at `(x, y)` in the audio clip editor.
+    pub fn right_click_audio_window(&mut self, x: f32, y: f32) {
+        self.app.editor_pointer_moved(EditorKind::AudioClip, x, y);
+        self.app
+            .editor_pressed(EditorKind::AudioClip, MouseButton::Right);
+        self.app.editor_released(EditorKind::AudioClip);
+        self.settle();
+    }
+
+    /// The playhead put at `sample`, as playback carrying it there would.
+    pub fn set_playhead(&mut self, sample: fontelle_types::Sample) {
+        self.app.view.position_sample = sample;
+        self.app.marker = sample;
+    }
+
+    /// Mixer strip `strip`'s fader as the window draws it, in dB.
+    pub fn mixer_strip_gain_db(&self, strip: usize) -> Option<f32> {
+        self.app.mixer_strips.get(strip).map(|s| s.gain_db)
+    }
+
+    /// Where the open effect's knob labelled `label` sits, 0 to 1, as its
+    /// window has it.
+    pub fn effect_param_value(&self, label: &str) -> Option<f32> {
+        self.app
+            .insert_view
+            .as_ref()?
+            .groups
+            .iter()
+            .flat_map(|g| g.params.iter())
+            .find(|p| p.label == label)
+            .map(|p| p.value)
+    }
+
+    /// A right click at `(x, y)` in the effect window.
+    pub fn right_click_effect_window(&mut self, x: f32, y: f32) {
+        self.app.editor_pointer_moved(EditorKind::Effect, x, y);
+        self.app
+            .editor_pressed(EditorKind::Effect, MouseButton::Right);
+        self.app.editor_released(EditorKind::Effect);
+        self.settle();
+    }
+
+    /// Where the effect window draws the knob labelled `label`.
+    pub fn effect_knob(&self, label: &str) -> Option<Rect> {
+        let view = self.app.insert_view.as_ref()?;
+        self.app
+            .insert_layout
+            .cells
+            .iter()
+            .find(|(g, p, _)| {
+                view.groups
+                    .get(*g)
+                    .and_then(|group| group.params.get(*p))
+                    .is_some_and(|param| param.label == label)
+            })
+            .map(|(_, _, cell)| *cell)
+    }
+
+    /// The pointer moving to `(x, y)` in the effect window.
+    pub fn move_effect_window(&mut self, x: f32, y: f32) {
+        self.app.editor_pointer_moved(EditorKind::Effect, x, y);
+    }
+
+    /// Whether the deck's Measure button is lit under the pointer.
+    pub fn measure_lit(&self) -> bool {
+        self.app.hover_measure
+    }
+
+    /// Whether `text` is shaped at the Master's big-number size.
+    pub fn shaped_big(&mut self, text: &str) -> bool {
+        self.app.shape_labels();
+        self.app
+            .labels
+            .get_styled(text, crate::canvas::MASTER_BIG_STYLE)
+            .is_some()
     }
 
     /// What a Master's window was last told.
@@ -410,6 +638,12 @@ impl Windowless {
     pub fn shaped_small(&mut self, text: &str) -> bool {
         self.app.shape_labels();
         self.app.labels.get_small(text).is_some()
+    }
+
+    /// Whether the instrument window shows Flopsynth — the selected
+    /// channel is one.
+    pub fn flopsynth_showing(&self) -> bool {
+        self.app.flopsynth.is_some()
     }
 
     /// Flopsynth's Presets page, shown as its tab shows it.
@@ -607,9 +841,34 @@ impl Windowless {
         self.app.rack.list
     }
 
+    /// Where the rack draws channel `index`'s row, if it is on screen.
+    pub fn rack_row(&self, index: usize) -> Option<Rect> {
+        self.app
+            .rack
+            .rows
+            .iter()
+            .find(|row| row.index == index)
+            .map(|row| row.frame)
+    }
+
+    /// The browser's lower list's area.
+    pub fn browser_preset_list(&self) -> Rect {
+        self.app.browser.presets
+    }
+
+    /// The row the browser's lower list is scrolled to.
+    pub fn browser_preset_scroll(&self) -> usize {
+        self.app.preset_scroll
+    }
+
+    /// The open menu's frame.
+    pub fn menu_frame(&self) -> Option<Rect> {
+        self.app.menu.as_ref().map(|(_, m)| m.frame)
+    }
+
     /// Where the rack is seen, in rows — gliding after a notch.
     pub fn rack_drawn_scroll(&self) -> f32 {
-        self.app.rack_glide.position()
+        self.app.list_springs[0].position() / self.app.options.theme.metrics.row_height
     }
 
     /// The row the rack is scrolled to.

@@ -691,6 +691,7 @@ impl Session {
             then,
             worker,
             singing,
+            masters: Vec::new(),
         });
         Ok(format!("{label}\u{2026}"))
     }
