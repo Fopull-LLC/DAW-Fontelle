@@ -52,6 +52,9 @@ pub struct BrowserLayout {
     /// The search field. §17.5's instant fuzzy search is the feature that makes
     /// a large collection usable, so it is the first thing in the panel.
     pub search: Rect,
+    /// The Projects tab's sort button, at the right end of the search row.
+    /// Empty on every other tab.
+    pub sort: Rect,
     pub files: Rect,
     pub file_rows: Vec<(usize, Rect)>,
     /// The files list's scroll bar, when it is longer than its room. The rows
@@ -358,6 +361,18 @@ pub fn browser_layout_split_at(
         let (_gap, rest) = under.split_top(GAP.min(under.height.max(0.0)));
         (search, rest)
     };
+    // The Projects tab's sort button takes a square off the right of the
+    // search row — *"a filter button next to the search bar"* (Ty,
+    // 2026-12-05). Only while the field keeps room to type in.
+    let (search, sort) = if mode == BrowserMode::Projects && search.width > search.height * 4.0 {
+        let side = search.height;
+        (
+            Rect::new(search.x, search.y, search.width - side - GAP, search.height).clamped(),
+            Rect::new(search.right() - side, search.y, side, search.height).clamped(),
+        )
+    } else {
+        (search, Rect::ZERO)
+    };
 
     // The footer comes off the bottom first, so a long list can never push the
     // buttons off the panel — which is the one thing they must not do, since
@@ -503,6 +518,7 @@ pub fn browser_layout_split_at(
         tabs,
         kinds,
         search,
+        sort,
         file_rows: rows(files, metrics, file_count, file_scroll),
         file_bar: RowScrollbar::of(
             files,
@@ -632,6 +648,8 @@ pub enum BrowserHit {
     NewProject,
     /// Bounce the open project to a WAV.
     Export,
+    /// The Projects tab's sort button: a menu of orders.
+    Sort,
     Nothing,
 }
 
@@ -661,6 +679,7 @@ impl BrowserHit {
             Self::Kind(fontelle_types::FolderKind::Audio) => "Browse your sounds and loops",
             Self::Search(BrowserMode::Sounds) => "Search every soundfont by name",
             Self::Search(BrowserMode::Projects) => "Search your projects by name",
+            Self::Sort => "Sort your projects by name, or when they were made or saved",
             // Never drawn in the settings tab: there is no box there. A hit is
             // an enum, though, and every case of one has to be a sentence.
             Self::Search(BrowserMode::Settings) => "Search your settings by name",
@@ -735,6 +754,9 @@ pub fn browser_hit(layout: &BrowserLayout, x: f32, y: f32) -> BrowserHit {
     }
     if layout.search.contains(x, y) {
         return BrowserHit::Search(layout.mode);
+    }
+    if layout.sort.contains(x, y) {
+        return BrowserHit::Sort;
     }
     // Before the lists, because it sits in the gap between them and a strip
     // that lost to a row would be a strip nobody can grab.

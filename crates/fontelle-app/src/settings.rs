@@ -48,11 +48,12 @@ pub use fontelle_types::FolderKind;
 /// Compatible plugin graphics, eleven since it remembers "Don't ask again"
 /// about it, twelve since a preset's star names its category
 /// (`Favorite::Preset::category`; an older star is matched to a preset by the
-/// session). Every added field carries
+/// session), thirteen since it keeps how the Projects tab is sorted
+/// (`project_order`). Every added field carries
 /// `#[serde(default)]`, so an older file still reads — the bump is so that an
 /// *older build* handed a newer file says "upgrade Fontelle" rather than
 /// "unknown field `midi_dir`".
-pub const SETTINGS_FORMAT_VERSION: u32 = 12;
+pub const SETTINGS_FORMAT_VERSION: u32 = 13;
 
 /// How many projects the start menu remembers. A menu's worth: past this a
 /// list stops being something you glance at and becomes something you search.
@@ -67,6 +68,10 @@ pub struct Settings {
     pub soundfont_dirs: Vec<PathBuf>,
     /// Where the file dialogs start. `None` means "ask" — never a guess.
     pub projects_dir: Option<PathBuf>,
+    /// How the Projects tab sorts the folder — its sort button. `default`,
+    /// so a file from before the button opens alphabetical.
+    #[serde(default)]
+    pub project_order: fontelle_types::ProjectOrder,
     /// A theme file, if the user has pointed at one (§16.6).
     pub theme: Option<PathBuf>,
     /// The look chosen on the settings page, by its name in the theme
@@ -439,6 +444,7 @@ impl Default for Settings {
             format_version: SETTINGS_FORMAT_VERSION,
             soundfont_dirs: Vec::new(),
             projects_dir: None,
+            project_order: fontelle_types::ProjectOrder::Name,
             theme_name: None,
             theme: None,
             midi_input: MidiInputSettings::default(),

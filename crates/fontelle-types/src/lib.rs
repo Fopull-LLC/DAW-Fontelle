@@ -37,6 +37,7 @@ mod param;
 mod patch_data;
 mod plugin;
 mod preset;
+mod project_order;
 mod scale;
 mod study;
 mod time;
@@ -118,6 +119,7 @@ pub use preset::{
     DeviceKind, DisgustingBeatPreset, PRESET_FORMAT_VERSION, Preset, PresetOrigin, PresetPayload,
     PresetRef, TrackChain, TrackInsert, TrackPreset,
 };
+pub use project_order::ProjectOrder;
 pub use scale::{
     KeyChange, KeyScale, MOST_SCALE_ROWS, PITCH_NAMES, SCALES, Scale, ScaleFamily, ScaleFinding,
     ScaleFit, ScaleNote, SungKey, find_scales, fit_to_scale, parse_scale, scale, scale_matches,

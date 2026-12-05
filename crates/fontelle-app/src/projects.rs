@@ -41,18 +41,12 @@ pub struct ProjectEntry {
     pub modified: String,
     /// The raw timestamp, for ordering. Not shown.
     modified_at: std::time::SystemTime,
+    /// When the bundle was made, for ordering; its last save where the
+    /// filesystem keeps no birth time.
+    created_at: std::time::SystemTime,
 }
 
-/// How the list is sorted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProjectOrder {
-    /// Alphabetical, which is how you look something up.
-    #[default]
-    Name,
-    /// Newest first, which is how you get back to what you were doing five
-    /// minutes ago.
-    Recent,
-}
+pub use fontelle_types::ProjectOrder;
 
 /// The projects folder, and what is in it.
 #[derive(Debug)]
@@ -144,15 +138,31 @@ impl ProjectLibrary {
             if !is_bundle(&path) {
                 continue;
             }
-            let modified_at = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
+            // **The manifest's time as well as the folder's.** A save
+            // rewrites the file inside the bundle; the folder's own time
+            // moves only when something in it is added or taken away, so by
+            // it alone *Date modified* put the song saved a minute ago among
+            // the ones not opened in a month.
+            let folder = entry.metadata().ok();
+            let modified_at = [
+                folder.as_ref().and_then(|m| m.modified().ok()),
+                std::fs::metadata(path.join(MANIFEST))
+                    .and_then(|m| m.modified())
+                    .ok(),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(std::time::UNIX_EPOCH);
+            // Not every filesystem keeps a birth time (and not every kernel
+            // hands one over); without one, made is read as last saved.
+            let created_at = folder.and_then(|m| m.created().ok()).unwrap_or(modified_at);
             self.entries.push(ProjectEntry {
                 name: bundle_name(&path),
                 modified: age(modified_at),
                 path,
                 modified_at,
+                created_at,
             });
         }
         self.sort();
@@ -164,12 +174,21 @@ impl ProjectLibrary {
     }
 
     fn sort(&mut self) {
+        use std::cmp::Reverse;
+        // The name settles ties, so two projects saved in the same second
+        // do not swap places from one scan to the next.
+        let name = |e: &ProjectEntry| e.name.to_lowercase();
         match self.order {
-            ProjectOrder::Name => self.entries.sort_by_key(|e| e.name.to_lowercase()),
-            // Newest first, hence the reversed key.
+            ProjectOrder::Name => self.entries.sort_by_key(name),
+            ProjectOrder::NameReversed => self.entries.sort_by_key(|e| Reverse(name(e))),
             ProjectOrder::Recent => self
                 .entries
-                .sort_by_key(|e| std::cmp::Reverse(e.modified_at)),
+                .sort_by_key(|e| (Reverse(e.modified_at), name(e))),
+            ProjectOrder::ModifiedOldest => self.entries.sort_by_key(|e| (e.modified_at, name(e))),
+            ProjectOrder::CreatedNewest => self
+                .entries
+                .sort_by_key(|e| (Reverse(e.created_at), name(e))),
+            ProjectOrder::CreatedOldest => self.entries.sort_by_key(|e| (e.created_at, name(e))),
         }
     }
 

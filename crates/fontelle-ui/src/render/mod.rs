@@ -11048,6 +11048,29 @@ fn draw_browser(
         );
     }
 
+    // The Projects tab's sort button, at the end of the search row.
+    if !l.sort.is_empty() {
+        let lit = chrome.hover == Some(BrowserHit::Sort);
+        fill_rect_rounded(
+            scene,
+            l.sort,
+            m.corner_radius,
+            if lit { p.accent } else { p.border },
+        );
+        let inset = (l.sort.height * 0.22).round();
+        draw_icon(
+            scene,
+            crate::icon::Icon::Sliders,
+            Rect::new(
+                l.sort.x + inset,
+                l.sort.y + inset,
+                l.sort.width - inset * 2.0,
+                l.sort.height - inset * 2.0,
+            ),
+            if lit { p.panel } else { p.text },
+        );
+    }
+
     // The search field: a field like any other while it has the keyboard,
     // so the caret is where the caret is and a press can move it.
     if !l.search.is_empty()

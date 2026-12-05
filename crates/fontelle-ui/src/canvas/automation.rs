@@ -234,3 +234,70 @@ pub const CURVE_SHAPES: [fontelle_model::CurveShape; 6] = [
     fontelle_model::CurveShape::Stepped,
     fontelle_model::CurveShape::Hold,
 ];
+
+/// What a row of a point's right-click menu does — see [`point_menu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointMenuRow {
+    Shape(fontelle_model::CurveShape),
+    /// The read-out: greyed, it only says.
+    Value,
+    TypeValue,
+    CopyValue,
+    PasteValue,
+    Delete,
+}
+
+/// A point's right-click menu: its shapes (the one it has greyed), its
+/// value as a number with *Type value…*, *Copy value* and *Paste value*,
+/// then *Delete point*.
+///
+/// > *"right click on automation points and copy their value, paste their
+/// > value, or see their current value as a decimal number, like how fl
+/// > studio lets you do"* (Ty, 2026-12-05)
+///
+/// The clipboard is the knobs' own, so a knob's value pastes onto a point
+/// and a point's onto a knob — both are 0..=1. Paste is greyed, not hidden,
+/// until something has been copied, as on a knob.
+pub fn point_menu(
+    current: Option<fontelle_model::CurveShape>,
+    value: Option<f64>,
+    can_paste: bool,
+) -> (Vec<super::MenuEntry>, Vec<PointMenuRow>) {
+    use super::MenuEntry;
+    let mut entries: Vec<MenuEntry> = CURVE_SHAPES
+        .iter()
+        .map(|shape| {
+            if current == Some(*shape) {
+                MenuEntry::disabled(curve_label(*shape))
+            } else {
+                MenuEntry::new(curve_label(*shape))
+            }
+        })
+        .collect();
+    let mut rows: Vec<PointMenuRow> = CURVE_SHAPES
+        .iter()
+        .map(|s| PointMenuRow::Shape(*s))
+        .collect();
+    if let Some(value) = value {
+        entries.push(MenuEntry::disabled(format!("Value {value:.3}")).after_rule());
+        rows.push(PointMenuRow::Value);
+    }
+    let typed = MenuEntry::new("Type value\u{2026}");
+    entries.push(if value.is_some() {
+        typed
+    } else {
+        typed.after_rule()
+    });
+    rows.push(PointMenuRow::TypeValue);
+    entries.push(MenuEntry::new("Copy value"));
+    rows.push(PointMenuRow::CopyValue);
+    entries.push(if can_paste {
+        MenuEntry::new("Paste value")
+    } else {
+        MenuEntry::disabled("Paste value")
+    });
+    rows.push(PointMenuRow::PasteValue);
+    entries.push(MenuEntry::new("Delete point").after_rule());
+    rows.push(PointMenuRow::Delete);
+    (entries, rows)
+}

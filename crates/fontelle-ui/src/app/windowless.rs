@@ -740,6 +740,16 @@ impl Windowless {
             .map(|(_, rect)| *rect)
     }
 
+    /// The browser's search box.
+    pub fn browser_search(&self) -> Rect {
+        self.app.browser.search
+    }
+
+    /// The Projects tab's sort button; empty on the other tabs.
+    pub fn browser_sort_button(&self) -> Rect {
+        self.app.browser.sort
+    }
+
     /// Where the browser's upper list draws row `index`, if it is on screen.
     pub fn browser_file_row(&self, index: usize) -> Option<Rect> {
         self.app
@@ -1136,6 +1146,51 @@ impl Windowless {
         let bounds = self.app.layout.window;
         self.app
             .open_menu(super::MenuTarget::NewInstrument, x, y, bounds);
+    }
+
+    /// An automation point's right-click menu, as a right-click on it opens.
+    pub fn open_point_menu(&mut self, clip: fontelle_types::ClipId, id: fontelle_types::PointId) {
+        let (x, y) = self.app.cursor;
+        let bounds = self.app.layout.window;
+        self.app
+            .open_menu(super::MenuTarget::Point { clip, id }, x, y, bounds);
+        self.settle();
+    }
+
+    /// The value *Copy value* holds — shared by every knob and point, 0..=1.
+    pub fn knob_clipboard(&self) -> Option<f32> {
+        self.app.knob_clipboard
+    }
+
+    /// Puts `value` on that clipboard, as copying a knob would.
+    pub fn set_knob_clipboard(&mut self, value: Option<f32>) {
+        self.app.knob_clipboard = value;
+    }
+
+    /// The open menu's entries: what each says and whether it can be chosen.
+    pub fn menu_entries(&self) -> Vec<(String, bool)> {
+        self.app
+            .menu
+            .as_ref()
+            .map(|(_, m)| {
+                m.entries
+                    .iter()
+                    .map(|e| (e.label.clone(), e.enabled))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Clicks the open menu's row whose label starts with `label`.
+    pub fn choose_menu_row(&mut self, label: &str) {
+        let row = self
+            .menu_rows()
+            .into_iter()
+            .find(|(_, l)| l.starts_with(label))
+            .unwrap_or_else(|| panic!("no {label:?} on the menu: {:?}", self.menu_rows()));
+        let (x, y) = (row.0.x + row.0.width / 2.0, row.0.y + row.0.height / 2.0);
+        self.click_studio(x, y);
+        self.settle();
     }
 
     /// What the open prompt's field shows, if a prompt is open.

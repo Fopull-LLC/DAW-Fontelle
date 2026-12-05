@@ -762,6 +762,8 @@ enum MenuTarget {
     /// plugin picker types into and for the same reason: a menu that is open
     /// already owns the keyboard.
     NameProject(NameFor),
+    /// The Projects tab's sort button: how the list is ordered.
+    ProjectOrder,
     /// Which of the three instruments to **make**, from the rack's add button.
     /// *"when you select new instrument it lets you select one of those."*
     NewInstrument,
@@ -1084,6 +1086,7 @@ impl MenuTarget {
             | Self::VocalNote
             | Self::AddEffect(_)
             | Self::NewInstrument
+            | Self::ProjectOrder
             | Self::ChangeInstrument(_)
             | Self::RenderChoice(_)
             | Self::Lane(_)
@@ -22043,6 +22046,11 @@ impl WindowApp {
             // one you can find again in a folder of them.
             BrowserHit::NewProject => self.leave(Leave::NewProject),
             BrowserHit::Export => self.export(),
+            BrowserHit::Sort => {
+                let button = self.browser.sort;
+                let bounds = self.layout.window;
+                self.open_menu(MenuTarget::ProjectOrder, button.x, button.bottom(), bounds);
+            }
             BrowserHit::Nothing => {}
         }
         self.tree.invalidate(BROWSER);
@@ -22940,27 +22948,35 @@ impl WindowApp {
                     item => MenuEntry::new(item.label_in(&self.keymap)),
                 })
                 .collect(),
-            // A point's shapes, then its removal. The shape it has is greyed,
-            // which is how the menu says which one that is.
+            // A point's shapes, its value, then its removal — `point_menu`.
             MenuTarget::Point { clip, id } => {
+                let point = self.curve_point(*clip, *id);
+                crate::canvas::point_menu(
+                    point.map(|p| p.curve),
+                    point.map(|p| p.value),
+                    self.knob_clipboard.is_some(),
+                )
+                .0
+            }
+            // Every order, the one in use greyed — how a menu here says
+            // which it is.
+            MenuTarget::ProjectOrder => {
                 let current = self
-                    .clips
+                    .options
+                    .document
+                    .as_ref()
+                    .map(|doc| doc.project_order())
+                    .unwrap_or_default();
+                fontelle_types::ProjectOrder::ALL
                     .iter()
-                    .find(|info| info.id == *clip)
-                    .and_then(|info| info.curve.iter().find(|p| p.id == *id))
-                    .map(|p| p.curve);
-                let mut entries: Vec<MenuEntry> = crate::canvas::CURVE_SHAPES
-                    .iter()
-                    .map(|shape| {
-                        if current == Some(*shape) {
-                            MenuEntry::disabled(crate::canvas::curve_label(*shape))
+                    .map(|order| {
+                        if *order == current {
+                            MenuEntry::disabled(order.label())
                         } else {
-                            MenuEntry::new(crate::canvas::curve_label(*shape))
+                            MenuEntry::new(order.label())
                         }
                     })
-                    .collect();
-                entries.push(MenuEntry::new("Delete point").after_rule());
-                entries
+                    .collect()
             }
             MenuTarget::GhostMenu => self.ghost_menu().0,
             MenuTarget::KeyRoot => crate::canvas::root_menu(self.key_root),
@@ -23962,6 +23978,11 @@ impl WindowApp {
                     ),
                 )
             }
+            // A point says its 0..=1 as the menu's read-out does.
+            MenuTarget::Point { clip, id } => match self.curve_point(*clip, *id) {
+                Some(point) => ("Point".to_string(), format!("{:.3}", point.value)),
+                None => return,
+            },
             _ => return,
         };
         let bounds = match target.editor_window() {
@@ -23992,6 +24013,45 @@ impl WindowApp {
         self.redraw_editors();
     }
 
+    /// Point `id` of automation clip `clip`, as the last refresh read it.
+    fn curve_point(
+        &self,
+        clip: fontelle_types::ClipId,
+        id: fontelle_types::PointId,
+    ) -> Option<crate::document::CurvePoint> {
+        self.clips
+            .iter()
+            .find(|info| info.id == clip)
+            .and_then(|info| info.curve.iter().find(|p| p.id == id))
+            .copied()
+    }
+
+    /// Sets a point's value — held to 0..=1 — where it is in time, as one
+    /// undo: a pasted or typed value is the drag that lands it there.
+    fn set_point_value(
+        &mut self,
+        clip: fontelle_types::ClipId,
+        id: fontelle_types::PointId,
+        value: f64,
+    ) {
+        let Some(point) = self.curve_point(clip, id) else {
+            return;
+        };
+        let value_delta = value.clamp(0.0, 1.0) - point.value;
+        if value_delta == 0.0 {
+            return;
+        }
+        self.apply_arrange_edits(vec![crate::canvas::ArrangeEdit::MovePoints {
+            clip,
+            ids: vec![id],
+            tick_delta: 0,
+            value_delta,
+        }]);
+        if let Some(doc) = &mut self.options.document {
+            doc.end_gesture();
+        }
+    }
+
     /// `text`, typed into the prompt for `knob`, set on it as one undo — or
     /// a toast saying it is not a value the knob takes.
     fn type_knob(&mut self, knob: &MenuTarget, text: &str) {
@@ -24009,6 +24069,15 @@ impl WindowApp {
             } else {
                 self.show_toast(format!("\"{text}\" is not a value this knob takes"), false);
                 self.redraw_editors();
+            }
+            return;
+        }
+        // A point takes a plain 0..=1, held to the ends; anything that is
+        // not a number is said so and changes nothing.
+        if let MenuTarget::Point { clip, id } = knob {
+            match text.trim().parse::<f64>() {
+                Ok(value) if value.is_finite() => self.set_point_value(*clip, *id, value),
+                _ => self.show_toast(format!("\"{text}\" is not a value from 0 to 1"), false),
             }
             return;
         }
@@ -25186,25 +25255,60 @@ impl WindowApp {
                 self.tree.invalidate(PANEL);
             }
             (MenuTarget::Point { clip, id }, index) => {
+                use crate::canvas::PointMenuRow as Row;
                 let (clip, id) = (*clip, *id);
-                let edit = match crate::canvas::CURVE_SHAPES.get(index) {
-                    Some(shape) => crate::canvas::ArrangeEdit::SetPointCurve {
+                let point = self.curve_point(clip, id);
+                let rows = crate::canvas::point_menu(
+                    point.map(|p| p.curve),
+                    point.map(|p| p.value),
+                    self.knob_clipboard.is_some(),
+                )
+                .1;
+                let edit = match rows.get(index).copied() {
+                    Some(Row::Shape(shape)) => crate::canvas::ArrangeEdit::SetPointCurve {
                         clip,
                         ids: vec![id],
-                        curve: *shape,
+                        curve: shape,
                     },
-                    None => {
+                    Some(Row::Delete) => {
                         self.timeline.delete_points();
                         crate::canvas::ArrangeEdit::RemovePoints {
                             clip,
                             ids: vec![id],
                         }
                     }
+                    Some(Row::CopyValue) => {
+                        self.knob_clipboard = point.map(|p| p.value as f32);
+                        return;
+                    }
+                    Some(Row::PasteValue) => {
+                        if let Some(value) = self.knob_clipboard {
+                            self.set_point_value(clip, id, f64::from(value));
+                        }
+                        return;
+                    }
+                    Some(Row::TypeValue) => {
+                        self.ask_knob_value(target);
+                        return;
+                    }
+                    Some(Row::Value) | None => return,
                 };
                 self.apply_arrange_edits(vec![edit]);
                 if let Some(doc) = &mut self.options.document {
                     doc.end_gesture();
                 }
+            }
+            (MenuTarget::ProjectOrder, index) => {
+                let Some(order) = fontelle_types::ProjectOrder::ALL.get(index).copied() else {
+                    return;
+                };
+                if let Some(doc) = &mut self.options.document {
+                    doc.set_project_order(order);
+                }
+                self.file_scroll = 0;
+                self.studio_revision = u64::MAX;
+                self.refresh_studio();
+                self.tree.invalidate(BROWSER);
             }
             (MenuTarget::GhostMenu, index) => {
                 if let Some(Some(filter)) = self.ghost_menu().1.get(index).copied() {

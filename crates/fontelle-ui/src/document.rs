@@ -1952,6 +1952,15 @@ pub trait StudioHost: DocumentHost {
         Vec::new()
     }
 
+    /// How [`projects`](StudioHost::projects) is sorted — the Projects tab's
+    /// sort button.
+    fn project_order(&self) -> fontelle_types::ProjectOrder {
+        fontelle_types::ProjectOrder::Name
+    }
+
+    /// Sorts the projects list `order`'s way, and remembers it.
+    fn set_project_order(&mut self, _order: fontelle_types::ProjectOrder) {}
+
     /// One line about where the projects are — what to say when the list is
     /// empty, which on a first run it is.
     fn project_status(&self) -> String {

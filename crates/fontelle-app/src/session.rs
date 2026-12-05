@@ -2606,6 +2606,7 @@ impl Session {
         if let Some(e) = error {
             self.message = Some(e.to_string());
         }
+        self.projects.set_order(self.settings.project_order);
         self.settings_path = Some(path);
         self.theme = self
             .theme_library()
@@ -12810,6 +12811,21 @@ impl StudioHost for Session {
             .filter_map(|index| self.projects.entries().get(index))
             .map(|entry| LibraryEntry::file(entry.name.clone(), entry.modified.clone()))
             .collect()
+    }
+
+    fn project_order(&self) -> fontelle_types::ProjectOrder {
+        self.projects.order()
+    }
+
+    fn set_project_order(&mut self, order: fontelle_types::ProjectOrder) {
+        self.projects.set_order(order);
+        if self.settings.project_order != order {
+            self.settings.project_order = order;
+            if let Err(e) = self.save_settings() {
+                self.message = Some(format!("could not write settings: {e}"));
+            }
+        }
+        self.touch();
     }
 
     fn project_status(&self) -> String {

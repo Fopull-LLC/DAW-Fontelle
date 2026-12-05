@@ -18,6 +18,8 @@
 //! `~/Documents`, and every test below runs against a scratch folder rather
 //! than the developer's own config.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use fontelle_app::{ProjectEntry, ProjectLibrary};
@@ -203,4 +205,95 @@ fn a_project_saved_into_the_folder_shows_up_when_the_list_is_refreshed() {
     assert_eq!(opened.project.channels.len(), project.channels.len());
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// > *"make a filter button next to the search bar in the projects tab that
+/// > lets you change how its ordered (alphabetically, date created, date
+/// > modified, etc.)"* (Ty, 2026-12-05)
+///
+/// Saving a project rewrites the file inside its bundle, not the bundle, so
+/// *modified* has to read the manifest: the folder's own time only moves when
+/// something in it is added or taken away.
+#[test]
+fn every_order_the_sort_button_offers_sorts_the_list_its_way() {
+    use fontelle_app::ProjectOrder;
+    let dir = scratch("every-order");
+    let alpha = a_bundle(&dir, "alpha");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let beta = a_bundle(&dir, "Beta");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    // alpha saved again: made first, touched last.
+    std::fs::write(alpha.join("project.json"), "{\"saved\":true}").unwrap();
+
+    let mut library = ProjectLibrary::default();
+    library.set_dir(Some(dir.clone()));
+    let first = |library: &ProjectLibrary| library.entries()[0].path.clone();
+
+    library.set_order(ProjectOrder::Name);
+    assert_eq!(first(&library), alpha, "A to Z, whatever the case");
+    library.set_order(ProjectOrder::NameReversed);
+    assert_eq!(first(&library), beta, "Z to A");
+    library.set_order(ProjectOrder::Recent);
+    assert_eq!(first(&library), alpha, "the last one saved");
+    library.set_order(ProjectOrder::ModifiedOldest);
+    assert_eq!(first(&library), beta);
+    // Not every filesystem keeps a birth time; where one does not, created
+    // falls back to modified, and there is nothing more to check.
+    if std::fs::metadata(&alpha).and_then(|m| m.created()).is_ok() {
+        library.set_order(ProjectOrder::CreatedNewest);
+        assert_eq!(first(&library), beta, "the last one made");
+        library.set_order(ProjectOrder::CreatedOldest);
+        assert_eq!(first(&library), alpha);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_orders_have_a_name_each_for_the_menu() {
+    use fontelle_app::ProjectOrder;
+    let labels: Vec<&str> = ProjectOrder::ALL.iter().map(|o| o.label()).collect();
+    assert_eq!(labels.len(), 6);
+    let mut unique = labels.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), labels.len(), "{labels:?}");
+    assert_eq!(ProjectOrder::default(), ProjectOrder::Name);
+}
+
+/// The order chosen is the order the next launch opens with.
+#[test]
+fn the_chosen_order_is_kept_in_the_settings_file() {
+    use fontelle_app::ProjectOrder;
+    use fontelle_app::settings::Settings;
+    let dir = scratch("order-kept");
+    let projects = dir.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let path = dir.join("settings.json");
+    let mut session = common::a_session_for(fontelle_app::blank_project(4, 120.0, 48_000))
+        .with_settings_path(path.clone());
+    session.set_projects_dir(Some(projects.clone()));
+    fontelle_ui::document::StudioHost::set_project_order(&mut session, ProjectOrder::CreatedOldest);
+    let (settings, error) = Settings::load_from(&path);
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(settings.project_order, ProjectOrder::CreatedOldest);
+
+    let again = common::a_session_for(fontelle_app::blank_project(4, 120.0, 48_000))
+        .with_settings_path(path.clone());
+    assert_eq!(
+        fontelle_ui::document::StudioHost::project_order(&again),
+        ProjectOrder::CreatedOldest
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_settings_file_from_before_the_button_opens_alphabetical() {
+    let old = fontelle_app::settings::Settings::default().to_json();
+    let mut value: serde_json::Value = serde_json::from_str(&old).unwrap();
+    value.as_object_mut().unwrap().remove("project_order");
+    value["format_version"] = serde_json::json!(12);
+    let settings =
+        fontelle_app::settings::Settings::from_json(&value.to_string()).expect("still reads");
+    assert_eq!(settings.project_order, fontelle_app::ProjectOrder::Name);
 }

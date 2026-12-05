@@ -61,8 +61,9 @@ pub use audio_clip::{
     nudge_route, set_audio_row_fraction, set_audio_row_from_text, toggle_audio_row,
 };
 pub use automation::{
-    AutomationBlock, CURVE_SHAPES, automation_block, automation_polyline, block_tick_at,
-    block_value_at, block_x_of_tick, block_y_of_value, curve_label, next_curve,
+    AutomationBlock, CURVE_SHAPES, PointMenuRow, automation_block, automation_polyline,
+    block_tick_at, block_value_at, block_x_of_tick, block_y_of_value, curve_label, next_curve,
+    point_menu,
 };
 pub use autoscroll::{AUTOSCROLL_DEAD_ZONE, AUTOSCROLL_TAP_S, Autoscroll};
 pub use browser::{
