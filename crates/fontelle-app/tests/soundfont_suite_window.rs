@@ -376,3 +376,24 @@ fn the_edit_button_makes_the_window_at_the_size_of_the_channel_it_opens() {
     let wanted = s.w.editor_open_size(EditorKind::Instrument);
     assert_eq!(made, vec![(EditorKind::Instrument, wanted)]);
 }
+
+/// > *"to add a layer in a soundfont id like the ability to click and drag a
+/// > soundfont from the soundfont browser on the left into the + new layer
+/// > button to add it as a new layer instead of having to always just
+/// > maually search through a list that pops up"* (Ty, 2026-12-05)
+#[test]
+fn a_preset_dropped_on_add_layer_is_a_new_layer_and_one_undo() {
+    let mut s = studio("dropped-layer");
+    assert_eq!(s.suite().layers.len(), 1);
+    let button = s.find(SuiteHit::Add);
+    assert!(
+        !s.w.document().library_presets().is_empty(),
+        "the kit's preset"
+    );
+    s.w.drop_preset_in_instrument_window(0, button.x + 10.0, button.y + button.height / 2.0);
+    s.w.tick();
+    assert_eq!(s.suite().layers.len(), 2, "a second layer");
+    fontelle_ui::document::DocumentHost::undo(s.w.document_mut());
+    s.w.tick();
+    assert_eq!(s.suite().layers.len(), 1, "one undo takes it away");
+}

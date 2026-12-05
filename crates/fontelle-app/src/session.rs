@@ -11273,6 +11273,21 @@ impl StudioHost for Session {
             .collect()
     }
 
+    fn preset_source(&self, index: usize) -> Option<(PathBuf, usize)> {
+        // A soundfont's preset and nothing else: Flopsynth's rows carry no
+        // file, and the Presets tab's may be a plugin's.
+        match self.preset_rows().into_iter().nth(index)? {
+            PresetRow::Preset { file, index, .. }
+                if file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("sf2") || e.eq_ignore_ascii_case("sf3")
+                }) =>
+            {
+                Some((file, index))
+            }
+            _ => None,
+        }
+    }
+
     fn query(&self) -> &str {
         // Whichever list is showing — see `set_browser_mode`.
         if self.browser_mode == fontelle_ui::canvas::BrowserMode::Import {

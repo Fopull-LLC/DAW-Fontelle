@@ -935,6 +935,16 @@ impl Windowless {
         self.app.rack.list
     }
 
+    /// Browser preset row `index`, carried out of the panel and let go at
+    /// `(x, y)` in the instrument window — the landing a release there makes.
+    pub fn drop_preset_in_instrument_window(&mut self, index: usize, x: f32, y: f32) {
+        let was = self.app.pointer_window.replace(EditorKind::Instrument);
+        self.app
+            .drop_browser_row(super::BrowserRow::Preset(index), x, y);
+        self.app.pointer_window = was;
+        self.settle();
+    }
+
     /// Channel `index`'s edit button — select it and open its instrument.
     pub fn rack_edit_button(&self, index: usize) -> Option<Rect> {
         self.app

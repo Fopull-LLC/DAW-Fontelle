@@ -20858,6 +20858,14 @@ impl WindowApp {
                     timeline: None,
                     name,
                     oscillators: &oscillators,
+                    add_layer: (kind == EditorKind::Instrument
+                        && self.suite.is_some()
+                        && self.suite_page == crate::canvas::SuitePage::Layers)
+                        .then(|| {
+                            self.suite_layout
+                                .rect_of(crate::canvas::SuiteHit::Add)
+                                .unwrap_or(crate::layout::Rect::ZERO)
+                        }),
                     desktop,
                 },
                 x,
@@ -20887,6 +20895,7 @@ impl WindowApp {
                 }),
                 name: None,
                 oscillators: &[],
+                add_layer: None,
                 desktop,
             },
             x,
@@ -21191,6 +21200,29 @@ impl WindowApp {
             _ => None,
         };
         let made = matches!(target, CarryTarget::NewChannel { .. });
+        // Onto a SoundFont's *+ Add layer*: the preset is a new layer — the
+        // edit the picker makes, without the picker.
+        if let (BrowserRow::Preset(index), CarryTarget::AddLayer { .. }) = (row, target) {
+            let source = self
+                .options
+                .document
+                .as_ref()
+                .and_then(|doc| doc.preset_source(index));
+            match source {
+                Some((file, preset)) => {
+                    self.suite_edit(crate::document::SuiteEdit::AddLayer { file, preset });
+                    // Scrolled to, with the button under it, as the picker's.
+                    self.suite_scroll = f32::MAX;
+                    self.relayout_editors();
+                    self.redraw_editor(EditorKind::Instrument);
+                }
+                None => {
+                    self.status = "that row is not a preset".to_string();
+                    self.tree.invalidate(BROWSER);
+                }
+            }
+            return;
+        }
         let Some(doc) = &mut self.options.document else {
             return;
         };
@@ -21248,7 +21280,7 @@ impl WindowApp {
             // row never gets it (`carry_target` is asked with `desktop`
             // false); listed rather than wildcarded so a new landing is a
             // compile error here and not a silent nothing.
-            (_, CarryTarget::Nowhere | CarryTarget::Open)
+            (_, CarryTarget::Nowhere | CarryTarget::Open | CarryTarget::AddLayer { .. })
             | (BrowserRow::Preset(_), CarryTarget::Clip { .. }) => return,
         };
         let landed = result.is_ok();
@@ -26224,7 +26256,12 @@ impl WindowApp {
                 }
                 // Anywhere else: it opens, on a new row where the window is
                 // looking, and the next file on the row under it.
-                CarryTarget::Open | CarryTarget::Panel | CarryTarget::Nowhere => {
+                // A file from the desktop is never a preset, so never over
+                // *+ Add layer*; listed with the places it opens from.
+                CarryTarget::Open
+                | CarryTarget::Panel
+                | CarryTarget::Nowhere
+                | CarryTarget::AddLayer { .. } => {
                     doc.set_arrival_row(arrival + index);
                     doc.drop_file(path)
                 }

@@ -1590,6 +1590,12 @@ pub trait StudioHost: DocumentHost {
     fn library_files(&self) -> Vec<LibraryEntry>;
     /// The presets inside the open file, filtered by the same search.
     fn library_presets(&self) -> Vec<LibraryEntry>;
+
+    /// Which soundfont, and which preset of it, preset row `index` is —
+    /// `None` for a heading, or a row that is not a soundfont's.
+    fn preset_source(&self, _index: usize) -> Option<(PathBuf, usize)> {
+        None
+    }
     fn query(&self) -> &str;
     fn set_query(&mut self, query: &str);
     /// Activates row `index` of [`library_files`](StudioHost::library_files).

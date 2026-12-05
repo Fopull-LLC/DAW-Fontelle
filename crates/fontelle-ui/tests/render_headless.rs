@@ -5143,6 +5143,7 @@ fn shoot_carry(
                 timeline: None,
                 name: None,
                 oscillators: &[],
+                add_layer: None,
                 desktop: false,
             },
             x,

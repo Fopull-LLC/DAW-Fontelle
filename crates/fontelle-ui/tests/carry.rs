@@ -92,6 +92,7 @@ fn scene<'a>(
         }),
         name: None,
         oscillators: &[],
+        add_layer: None,
         desktop: false,
     }
 }
@@ -429,6 +430,7 @@ fn a_window_with_no_studio_in_it_refuses_everything() {
         timeline: None,
         name: None,
         oscillators: &[],
+        add_layer: None,
         desktop: false,
     };
     assert!(carry_target(&empty, 100.0, 100.0).refuses());
@@ -451,6 +453,7 @@ fn the_instrument_windows_name_stands_for_the_channel_it_has_open() {
         timeline: None,
         name: Some((2, field)),
         oscillators: &[],
+        add_layer: None,
         desktop: false,
     };
     let (x, y) = mid(field);
@@ -498,6 +501,7 @@ fn a_sound_over_an_oscillator_card_becomes_that_oscillators_sound() {
         timeline: None,
         name: Some((2, field)),
         oscillators: &cards,
+        add_layer: None,
         desktop: false,
     };
     let (x, y) = mid(cards[1].frame);
@@ -538,6 +542,7 @@ fn a_preset_over_an_oscillator_card_is_refused() {
         timeline: None,
         name: None,
         oscillators: &cards,
+        add_layer: None,
         desktop: false,
     };
     let (x, y) = mid(cards[0].frame);
@@ -1019,6 +1024,7 @@ fn a_desktop_file_that_is_not_a_sound_opens_wherever_it_is_let_go() {
         timeline: None,
         name: None,
         oscillators: &cards,
+        add_layer: None,
         desktop: true,
     };
     let (x, y) = mid(cards[0].frame);
@@ -1134,4 +1140,50 @@ fn a_very_short_sound_is_still_a_visible_block() {
         panic!("a clip");
     };
     assert!(row.width >= 2.0, "a hit is a block you can see: {row:?}");
+}
+
+// ------------------------------------------------- a soundfont's layers ---
+
+/// > *"to add a layer in a soundfont id like the ability to click and drag a
+/// > soundfont from the soundfont browser on the left into the + new layer
+/// > button to add it as a new layer instead of having to always just
+/// > maually search through a list that pops up"* (Ty, 2026-12-05)
+fn layers_window(carried: Carried, button: Rect) -> CarryScene<'static> {
+    CarryScene {
+        carried,
+        rack: None,
+        panel: None,
+        timeline: None,
+        name: Some((0, Rect::new(10.0, 4.0, 300.0, 24.0))),
+        oscillators: &[],
+        add_layer: Some(button),
+        desktop: false,
+    }
+}
+
+#[test]
+fn a_preset_over_add_layer_becomes_a_layer() {
+    let button = Rect::new(22.0, 460.0, 160.0, 32.0);
+    let (x, y) = mid(button);
+    assert_eq!(
+        carry_target(&layers_window(Carried::Preset, button), x, y),
+        CarryTarget::AddLayer { rect: button }
+    );
+    assert_eq!(
+        carry_note(
+            &CarryTarget::AddLayer { rect: button },
+            &channels(),
+            &[],
+            &fontelle_types::Meter::constant(4)
+        ),
+        "As a new layer"
+    );
+}
+
+#[test]
+fn a_sound_over_add_layer_is_refused() {
+    // A layer is a soundfont's preset; a recording is not one.
+    let button = Rect::new(22.0, 460.0, 160.0, 32.0);
+    let (x, y) = mid(button);
+    assert!(carry_target(&layers_window(Carried::Audio, button), x, y).refuses());
 }

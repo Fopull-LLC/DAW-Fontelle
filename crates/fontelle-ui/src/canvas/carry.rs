@@ -88,6 +88,13 @@ pub enum CarryTarget {
         card: usize,
         rect: Rect,
     },
+    /// A SoundFont's *+ Add layer* button: the preset becomes a new layer
+    /// of that instrument.
+    ///
+    /// > *"click and drag a soundfont from the soundfont browser on the left
+    /// > into the + new layer button to add it as a new layer"* (Ty,
+    /// > 2026-12-05)
+    AddLayer { rect: Rect },
     /// The arrangement: a clip starting at `tick`, marked by `row` — the
     /// block it will become when its length is known, and otherwise the
     /// whole row it will land on — with its left edge at `at`.
@@ -146,7 +153,8 @@ impl CarryTarget {
             Self::Channel { rect, .. }
             | Self::NewChannel { rect }
             | Self::Instrument { rect, .. }
-            | Self::Oscillator { rect, .. } => Some(*rect),
+            | Self::Oscillator { rect, .. }
+            | Self::AddLayer { rect } => Some(*rect),
             Self::Clip { row, .. } => Some(*row),
             Self::Open | Self::Panel | Self::Nowhere => None,
         }
@@ -207,6 +215,9 @@ pub struct CarryScene<'a> {
     /// Flopsynth's oscillator cards, when that is the window the pointer is
     /// in: each one takes a sound. Empty for every other window.
     pub oscillators: &'a [CarryOscillator],
+    /// A SoundFont's *+ Add layer* button, when that is the window the
+    /// pointer is in: a preset let go on it is a new layer.
+    pub add_layer: Option<Rect>,
     /// Whether what is carried came in from **outside the window** — a file
     /// dragged out of the file manager rather than a row out of the browser.
     ///
@@ -253,6 +264,15 @@ fn carry_place(scene: &CarryScene<'_>, x: f32, y: f32) -> CarryTarget {
     // anywhere: not a card, not a channel, not a row.
     if scene.carried == Carried::File {
         return CarryTarget::Nowhere;
+    }
+    // A SoundFont's *+ Add layer* takes a **preset** — a layer is one; a
+    // recording is not.
+    if scene.carried == Carried::Preset
+        && let Some(button) = scene.add_layer
+        && !button.is_empty()
+        && button.contains(x, y)
+    {
+        return CarryTarget::AddLayer { rect: button };
     }
     // The instrument window first: while the pointer is in it, nothing else in
     // the scene is even in the same coordinate space.
@@ -424,6 +444,7 @@ pub fn carry_note(
             _ => "As this oscillator\u{2019}s sound".to_string(),
         },
         CarryTarget::NewChannel { .. } => "A new channel".to_string(),
+        CarryTarget::AddLayer { .. } => "As a new layer".to_string(),
         CarryTarget::Open => "A new row in view".to_string(),
         CarryTarget::Clip { tick, lane, .. } => match lane {
             Some(index) => format!("Onto row {} at bar {}", index + 1, bar_label(*tick, meter)),
