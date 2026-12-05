@@ -2488,7 +2488,9 @@ fn a_rename_with_everything_selected_shows_the_selection_and_the_caret_where_it_
         Color(pixels[i..i + 4].try_into().unwrap())
     };
     let name = l.strips[1].name;
-    let (px, py) = (name.x as u32 + 4, (name.y + name.height / 2.0) as u32);
+    // The text starts past the strip's grip, at the name row's left end.
+    let start = l.strips[1].grip.right().max(name.x);
+    let (px, py) = (start as u32 + 4, (name.y + name.height / 2.0) as u32);
 
     // Everything selected, caret at the end: the wash covers the name.
     let (selected, ..) = shoot_mixer_renaming(Some((
@@ -2517,7 +2519,7 @@ fn a_rename_with_everything_selected_shows_the_selection_and_the_caret_where_it_
         },
     )))
     .unwrap();
-    let text_x = name.x as u32 + 3;
+    let text_x = start as u32 + 3;
     let column = |pixels: &[u8], x: u32| {
         (name.y as u32 + 3..(name.y + name.height) as u32 - 3)
             .any(|y| near(at(pixels, x, y), theme.palette.accent))
