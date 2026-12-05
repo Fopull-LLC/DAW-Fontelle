@@ -57,6 +57,15 @@ impl Windowless {
         self.settle();
     }
 
+    /// The instrument window closed, as its close button closes it.
+    pub fn close_instrument_panel(&mut self) {
+        self.app
+            .windowless
+            .retain(|(kind, _)| *kind != EditorKind::Instrument);
+        self.app.close_editor(EditorKind::Instrument);
+        self.settle();
+    }
+
     /// The SoundFont suite's page as it is laid out now (#64).
     pub fn suite_layout(&self) -> &crate::canvas::SuiteLayout {
         &self.app.suite_layout
@@ -123,6 +132,15 @@ impl Windowless {
         self.app.press(winit::event::MouseButton::Left, x, y);
         self.app.studio_released();
         self.settle();
+    }
+
+    /// A click as the event loop delivers it: the press and the release and
+    /// nothing read from the document after — what the loop's next pass
+    /// finds. See [`make_pending_editors`](Self::make_pending_editors).
+    pub fn click_studio_unsettled(&mut self, x: f32, y: f32) {
+        self.app.cursor = (x, y);
+        self.app.press(winit::event::MouseButton::Left, x, y);
+        self.app.studio_released();
     }
 
     /// `button` going down at `(x, y)` in the studio's own window, and
@@ -915,6 +933,26 @@ impl Windowless {
     /// The rack's list area.
     pub fn rack_list(&self) -> Rect {
         self.app.rack.list
+    }
+
+    /// Channel `index`'s edit button — select it and open its instrument.
+    pub fn rack_edit_button(&self, index: usize) -> Option<Rect> {
+        self.app
+            .rack
+            .rows
+            .iter()
+            .find(|row| row.index == index)
+            .map(|row| row.edit)
+    }
+
+    /// The windows a press asked for, made as the loop makes them: each at
+    /// the size it would be created at. Taken, so they are not made twice.
+    pub fn make_pending_editors(&mut self) -> Vec<(EditorKind, (u32, u32))> {
+        self.app.prepare_pending_editors();
+        std::mem::take(&mut self.app.pending_editors)
+            .into_iter()
+            .map(|kind| (kind, self.app.editor_open_size(kind).0))
+            .collect()
     }
 
     /// Where the rack draws channel `index`'s row, if it is on screen.

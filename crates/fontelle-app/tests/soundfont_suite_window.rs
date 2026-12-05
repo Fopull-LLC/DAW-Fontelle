@@ -343,3 +343,36 @@ fn a_tall_stack_scrolls_and_the_add_button_follows_a_new_layer() {
         "and the first card is above the fold"
     );
 }
+
+/// > *"soundfont window looks squished when i open it and i have to resize
+/// > it to make it look right"* (Ty, 2026-12-05)
+///
+/// The channel's edit button selects the channel and opens its window in
+/// one press. The window was made before the studio had read the newly
+/// selected channel, so at the size of the one selected before — a knob
+/// grid — and set right by a resize a pass later, which a Wayland
+/// compositor can drop for a window it has not shown yet.
+#[test]
+fn the_edit_button_makes_the_window_at_the_size_of_the_channel_it_opens() {
+    let mut s = studio("made-size");
+    s.w.close_instrument_panel();
+    s.w.document_mut().add_channel().expect("a second channel");
+    let piano = s.w.document().selected_channel();
+    assert_ne!(piano, 0, "the new channel is selected");
+    s.w.tick();
+    assert!(
+        s.w.document().soundfont_suite().is_none(),
+        "not a soundfont"
+    );
+
+    let edit = s.w.rack_edit_button(0).expect("the kit's row is on screen");
+    s.w.click_studio_unsettled(edit.x + edit.width / 2.0, edit.y + edit.height / 2.0);
+    let made = s.w.make_pending_editors();
+    s.w.tick();
+    assert!(
+        s.w.document().soundfont_suite().is_some(),
+        "the kit is open"
+    );
+    let wanted = s.w.editor_open_size(EditorKind::Instrument);
+    assert_eq!(made, vec![(EditorKind::Instrument, wanted)]);
+}

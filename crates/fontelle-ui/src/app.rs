@@ -6554,6 +6554,7 @@ impl WindowApp {
     /// Creates whatever `open_editor` has queued. Called from the one place
     /// with an event loop in hand and nothing else to do.
     fn create_pending_editors(&mut self, event_loop: &ActiveEventLoop) {
+        self.prepare_pending_editors();
         while let Some(kind) = self.pending_editors.pop() {
             if self.editors.iter().any(|e| e.kind == kind) {
                 continue;
@@ -6564,6 +6565,24 @@ impl WindowApp {
                 self.status = e;
                 self.tree.invalidate(BROWSER);
             }
+        }
+    }
+
+    /// Reads the studio before the windows a press asked for are made, so
+    /// each is made at the size of what it will show.
+    ///
+    /// > *"soundfont window looks squished when i open it and i have to
+    /// > resize it to make it look right"* (Ty, 2026-12-05)
+    ///
+    /// A channel's edit button selects the channel and asks for its window
+    /// in one press, and this pass runs before the one that reads the
+    /// document: the window was made at the size of the channel selected
+    /// before (620×760 for a knob grid, where a SoundFont's layers want
+    /// 980 wide) and set right by a resize a pass later — which a Wayland
+    /// compositor may drop for a window it has not yet shown.
+    pub(crate) fn prepare_pending_editors(&mut self) {
+        if !self.pending_editors.is_empty() {
+            self.refresh_studio();
         }
     }
 
