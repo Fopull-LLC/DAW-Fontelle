@@ -2339,6 +2339,7 @@ pub fn drum_kit(style: DrumKitStyle) -> Patch {
     let layers = drum_slots(style)
         .into_iter()
         .map(|slot| Layer {
+            group: 0,
             source: Source::Drum(slot.voice),
             // Exactly its own key. That is what makes `fontelle_app::key_map`
             // read the patch as a key map and write each hit's name on its

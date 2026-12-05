@@ -240,6 +240,7 @@ pub fn is_flopsynth(patch: &Patch) -> bool {
 /// A layer over every key and velocity, carrying `osc`.
 fn synth_layer(osc: SynthOsc, gain_db: f32) -> Layer {
     Layer {
+        group: 0,
         source: Source::Synth(osc),
         // Every key, always: an oscillator has no recorded range to run out
         // of, and an instrument with holes in the keyboard would be a strange
@@ -334,6 +335,7 @@ pub fn flopsynth_init() -> Patch {
     let filter_env = crate::patch::envelope_at_rest();
 
     let mut patch = Patch {
+        groups: Vec::new(),
         wavetables: Vec::new(),
         samples: Vec::new(),
         oversampling: Oversampling::Off,

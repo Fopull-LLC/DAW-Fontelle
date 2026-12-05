@@ -57,6 +57,35 @@ impl Windowless {
         self.settle();
     }
 
+    /// The SoundFont suite's page as it is laid out now (#64).
+    pub fn suite_layout(&self) -> &crate::canvas::SuiteLayout {
+        &self.app.suite_layout
+    }
+
+    /// Where the instrument window draws the control at `address`, when it
+    /// is wholly on it.
+    pub fn instrument_cell(&self, address: &str) -> Option<Rect> {
+        let view = self.app.instrument.as_ref()?;
+        view.groups.iter().enumerate().find_map(|(g, group)| {
+            let p = group
+                .params
+                .iter()
+                .position(|param| param.address.as_str() == address)?;
+            self.app
+                .instrument_layout
+                .control(g, p)
+                .filter(|r| !r.is_empty())
+        })
+    }
+
+    /// The wheel turned `dy` notches (up positive) over `(x, y)` in the
+    /// instrument window.
+    pub fn wheel_instrument_panel(&mut self, x: f32, y: f32, dy: f32) {
+        self.app.editor_pointer_moved(EditorKind::Instrument, x, y);
+        self.app.editor_wheel(EditorKind::Instrument, x, y, 0.0, dy);
+        self.settle();
+    }
+
     /// The singer panel as it is laid out now.
     pub fn singer_layout(&self) -> &SingerPanelLayout {
         &self.app.singer_layout

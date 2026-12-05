@@ -688,6 +688,10 @@ pub struct Session {
     input_tap: Option<fontelle_engine::InputTap>,
     /// Each take's waveform for the Record page, made once.
     take_peaks: std::cell::RefCell<HashMap<fontelle_types::AssetId, study::Peaks>>,
+    /// The SoundFont suite's pictures of each recording (#64), worked out
+    /// the first time the window shows one and kept: the view is rebuilt
+    /// every frame. A sample's audio never changes under its id.
+    suite_pictures: std::cell::RefCell<crate::suite::Pictures>,
     /// Bumped whenever anything the window's panels draw has changed. The
     /// window re-reads its lists on a change and not once a frame.
     revision: u64,
@@ -1918,6 +1922,7 @@ impl Session {
             slice_keys_memo: None,
             input_tap: None,
             take_peaks: std::cell::RefCell::new(HashMap::new()),
+            suite_pictures: std::cell::RefCell::new(HashMap::new()),
             revision: 1,
             preset_bank: crate::preset_bank::PresetBank::new(settings.user_preset_dir()),
             preset_device_open: None,
@@ -8062,6 +8067,73 @@ impl Session {
     ///
     /// `pub` so a test can read what the panel is drawing without a window —
     /// there is no other route to a channel's instrument from outside.
+    /// The selected channel's patch when it is a stack of soundfont
+    /// layers (#64), with its one layer made if it had none yet — the
+    /// suite's starting point for a read or an edit.
+    fn suite_patch(&self) -> Option<(ChannelId, fontelle_core::Patch)> {
+        let channel_id = self.selected_channel_id()?;
+        let channel = self.project.channels.get(channel_id)?;
+        let mut patch = self.selected_patch()?;
+        // A channel that never said what it is — a song from before the
+        // field, or one `--play-sf2` wrote — is a soundfont when its
+        // recordings come out of one. `kind_of` cannot tell: an import's
+        // zones are `Source::Sample`, the same as a sampler's (seen on
+        // `:99`, where such a channel opened on the old wall of knobs).
+        let soundfont = match channel.instrument {
+            Some(kind) => kind == fontelle_types::InstrumentKind::SoundFont,
+            None => self.suite_fonts(&patch).iter().any(|font| {
+                font.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("sf2") || e.eq_ignore_ascii_case("sf3"))
+            }),
+        };
+        if !soundfont || !crate::suite::has_zones(&patch) {
+            return None;
+        }
+        let name = self.first_layer_name(channel, &patch);
+        crate::suite::ensure_groups(&mut patch, &name);
+        Some((channel_id, patch))
+    }
+
+    /// What an instrument's own zones are called as a layer: the font and
+    /// the preset the channel says it is, else the font its first zone is
+    /// read from and the channel's name.
+    fn first_layer_name(
+        &self,
+        channel: &fontelle_model::Channel,
+        patch: &fontelle_core::Patch,
+    ) -> String {
+        if let Some(preset) = &channel.preset
+            && preset.origin == fontelle_types::PresetOrigin::Soundfont
+            && !preset.category.is_empty()
+        {
+            return format!("{} — {}", preset.category, preset.name);
+        }
+        let font = patch.layers.iter().find_map(|layer| match layer.source {
+            fontelle_core::Source::Sample { file } => self.library.provenance().get(&file),
+            _ => None,
+        });
+        match font {
+            Some(file) => crate::suite::layer_name(&file.file.path, &channel.name),
+            None => channel.name.clone(),
+        }
+    }
+
+    /// The fonts a soundfont instrument's zones are read from, in the order
+    /// it first names them.
+    fn suite_fonts(&self, patch: &fontelle_core::Patch) -> Vec<PathBuf> {
+        let mut fonts: Vec<PathBuf> = Vec::new();
+        for layer in &patch.layers {
+            if let fontelle_core::Source::Sample { file } = layer.source
+                && let Some(found) = self.library.provenance().get(&file)
+                && !fonts.contains(&found.file.path)
+            {
+                fonts.push(found.file.path.clone());
+            }
+        }
+        fonts
+    }
+
     pub fn selected_patch(&self) -> Option<fontelle_core::Patch> {
         let channel = self.selected_channel_id()?;
         if let Some((cached, patch)) = &self.patch_cache
@@ -8282,6 +8354,7 @@ impl Session {
         };
         let patch = fontelle_core::Patch {
             layers: vec![fontelle_core::Layer {
+                group: 0,
                 source: fontelle_core::Source::Sample { file: imported.id },
                 // Every key: a file has no recorded range to run out of.
                 key_range: (0, 127),
@@ -15818,6 +15891,143 @@ impl StudioHost for Session {
             })
     }
 
+    fn soundfont_suite(&self) -> Option<fontelle_ui::document::SoundfontSuiteView> {
+        let (_, patch) = self.suite_patch()?;
+        let store = self.library.store();
+        let mut view = crate::suite::view(
+            &patch,
+            &store,
+            |id| self.library.name(id).map(str::to_string),
+            &mut self.suite_pictures.borrow_mut(),
+        );
+        let automated = fontelle_model::automated_targets(&self.project);
+        for layer in &mut view.layers {
+            for knob in &mut layer.knobs {
+                knob.automated = automated.contains(&knob.address);
+            }
+        }
+        Some(view)
+    }
+
+    fn suite_edit(&mut self, edit: fontelle_ui::document::SuiteEdit) -> Result<(), String> {
+        use fontelle_ui::document::SuiteEdit;
+        let (channel_id, mut patch) = self
+            .suite_patch()
+            .ok_or_else(|| "this channel is not playing a soundfont".to_string())?;
+        let import = |session: &mut Self, file: &Path, preset: usize| {
+            let imported = session
+                .library
+                .import_sf2(file, preset)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            let preset_name = fontelle_assets::list_presets(file)
+                .ok()
+                .and_then(|presets| presets.into_iter().find(|p| p.index == preset))
+                .map(|p| p.name)
+                .unwrap_or_default();
+            Ok::<_, String>((imported, crate::suite::layer_name(file, &preset_name)))
+        };
+        match edit {
+            SuiteEdit::AddLayer { file, preset } => {
+                if patch.groups.len() >= fontelle_core::MAX_LAYER_GROUPS {
+                    return Err(format!(
+                        "An instrument holds {} layers at most",
+                        fontelle_core::MAX_LAYER_GROUPS
+                    ));
+                }
+                let (imported, name) = import(self, &file, preset)?;
+                // The layer ids this channel's lanes name.
+                let prefix = fontelle_types::ParamTarget::ChannelPatch {
+                    channel: channel_id,
+                    param: "patch/group[".to_string(),
+                }
+                .address();
+                let named: Vec<u32> = fontelle_model::automated_targets(&self.project)
+                    .iter()
+                    .filter_map(|target| {
+                        let rest = target.as_str().strip_prefix(prefix.as_str())?;
+                        rest.split(']').next()?.parse().ok()
+                    })
+                    .collect();
+                crate::suite::add_layer(&mut patch, imported, name, &named)?;
+            }
+            SuiteEdit::ReplaceLayer { id, file, preset } => {
+                let (imported, name) = import(self, &file, preset)?;
+                crate::suite::replace_layer(&mut patch, id, imported, name)?;
+            }
+            SuiteEdit::RemoveLayer { id } => crate::suite::remove_layer(&mut patch, id)?,
+            SuiteEdit::MoveLayer { id, to } => crate::suite::move_layer(&mut patch, id, to)?,
+        }
+        self.used_by_the_selected_instrument();
+        self.store_patch_structural(channel_id, patch);
+        self.touch();
+        Ok(())
+    }
+
+    fn suite_searching(&self) -> bool {
+        self.preset_index.running()
+    }
+
+    fn suite_preset_rows(&mut self, query: &str) -> Vec<fontelle_ui::document::SuitePresetRow> {
+        use fontelle_ui::document::SuitePresetRow;
+        /// Enough to choose from; a search that matches more wants a word more.
+        const MOST: usize = 300;
+        let query = query.trim();
+        if query.is_empty() {
+            let mut fonts = self
+                .suite_patch()
+                .map(|(_, patch)| self.suite_fonts(&patch))
+                .unwrap_or_default();
+            if let Some(open) = &self.open_file
+                && !fonts.contains(open)
+            {
+                fonts.push(open.clone());
+            }
+            return fonts
+                .iter()
+                .flat_map(|file| {
+                    fontelle_assets::list_presets(file)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(move |preset| SuitePresetRow {
+                            label: crate::suite::layer_name(file, &preset.name),
+                            file: file.clone(),
+                            preset: preset.index,
+                        })
+                })
+                .take(MOST)
+                .collect();
+        }
+        // The whole collection, read once on a thread (the browser's own
+        // search index) — asked for here when the browser never has been.
+        if !self.preset_index.ready && !self.preset_index.running() {
+            let files: Vec<PathBuf> = self
+                .bank
+                .entries()
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            self.preset_index.start(files);
+        }
+        let labels: Vec<String> = self
+            .preset_index
+            .hits
+            .iter()
+            .map(|hit| format!("{} {}", hit.file_name, hit.name))
+            .collect();
+        crate::bank::matches_names(&labels, query)
+            .into_iter()
+            .take(MOST)
+            .map(|index| {
+                let hit = &self.preset_index.hits[index];
+                SuitePresetRow {
+                    label: format!("{} — {}", hit.file_name, hit.name),
+                    file: hit.file.clone(),
+                    preset: hit.index,
+                }
+            })
+            .collect()
+    }
+
     fn set_instrument_param(&mut self, address: &fontelle_types::ParamAddress, value: f32) {
         let Some(channel_id) = self.selected_channel_id() else {
             return;
@@ -15911,6 +16121,20 @@ impl StudioHost for Session {
         let Some(mut patch) = self.selected_patch() else {
             return;
         };
+        // A soundfont layer's knob on an instrument that has no layers yet
+        // (#64): the first one is made — every zone, the patch's envelope —
+        // and set, as one undo that takes the stack away again. Through the
+        // rebuild, because the patch's shape changed.
+        if address.as_str().starts_with("patch/group[")
+            && patch.groups.is_empty()
+            && let Some((_, mut stacked)) = self.suite_patch()
+        {
+            if crate::instrument::set(&mut stacked, address.as_str(), value) {
+                self.store_patch_structural(channel_id, stacked);
+                self.touch();
+            }
+            return;
+        }
         // An address this build does not recognise changes nothing and is not
         // an error (INVARIANT 7): a project naming a parameter a later build
         // dropped has to open rather than refuse.

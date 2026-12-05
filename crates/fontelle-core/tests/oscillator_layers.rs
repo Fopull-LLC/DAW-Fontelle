@@ -47,6 +47,7 @@ fn flat() -> EnvelopeConfig {
 fn osc_patch(kind: OscKind) -> Patch {
     Patch {
         layers: vec![Layer {
+            group: 0,
             source: Source::Oscillator(kind),
             key_range: (0, 127),
             vel_range: (0, 127),

@@ -238,6 +238,9 @@ pub fn set(patch: &mut Patch, address: &str, value: f32) -> bool {
             if let Some((index, field)) = indexed(address, "patch/layer[") {
                 return set_layer(patch, index, field, value);
             }
+            if let Some((index, field)) = indexed(address, "patch/group[") {
+                return set_group(patch, index, field, value);
+            }
             if let Some((index, field)) = indexed(address, "patch/lfo[") {
                 return set_lfo(patch, index, field, value);
             }
@@ -486,6 +489,32 @@ fn set_layer(patch: &mut Patch, index: usize, field: &str, value: f32) -> bool {
             layer.vel_range.0 = layer.vel_range.0.min(high);
         }
         "vel_fade" => layer.playback.vel_fade = (value.clamp(0.0, 1.0) * 127.0).round() as u8,
+        // A sampled zone's own start and loop (the SoundFont suite's sample
+        // page, #64), as a share of its recording — the zone knows its
+        // length (`end_offset`), the knob does not. The loop keeps its two
+        // ends in order, a frame apart at least.
+        "start" | "loop_start" | "loop_end" => {
+            if !matches!(layer.source, Source::Sample { .. }) {
+                return false;
+            }
+            let frames = layer.playback.end_offset.max(0.0);
+            let at = f64::from(value.clamp(0.0, 1.0)) * frames;
+            let playback = &mut layer.playback;
+            match field {
+                "start" => playback.start_offset = at.min((frames - 1.0).max(0.0)),
+                "loop_start" => playback.loop_start = at.min(playback.loop_end - 1.0).max(0.0),
+                _ => playback.loop_end = at.max(playback.loop_start + 1.0).min(frames),
+            }
+        }
+        // And its own tuning, which "tune" refuses a sampled zone so the
+        // instrument panel cannot transpose a piano by accident: here it is
+        // asked for by name, two octaves either way.
+        "zone_tune" => {
+            if !matches!(layer.source, Source::Sample { .. }) {
+                return false;
+            }
+            layer.fine_tune_cents = lerp(value, -ZONE_TUNE_CENTS, ZONE_TUNE_CENTS);
+        }
         // The three below are an oscillator's, and they are refused on a
         // sampled layer rather than silently writing a root key and a tuning
         // that would transpose somebody's piano.
@@ -518,6 +547,58 @@ fn set_layer(patch: &mut Patch, index: usize, field: &str, value: f32) -> bool {
         _ => return false,
     }
     true
+}
+
+/// How far a sampled zone's own tune reaches, in cents either way (#64).
+pub const ZONE_TUNE_CENTS: f32 = 2400.0;
+/// How far a soundfont layer's tune reaches, the same.
+pub const GROUP_TUNE_CENTS: f32 = 2400.0;
+/// The latest a layer's start may be, in milliseconds. Squared on its
+/// travel, so the first tenth of a second — where a drum's attack is —
+/// has most of the knob.
+pub const GROUP_START_MAX_MS: f32 = 2000.0;
+
+/// One knob of one soundfont layer (#64), by the layer's **id** — not its
+/// place, so a lane drawn for a layer keeps driving it however the stack is
+/// reordered. **INVARIANT 7:** `patch/group[<id>]/…` is what a saved lane
+/// names.
+fn set_group(patch: &mut Patch, id: usize, field: &str, value: f32) -> bool {
+    let Some(group) = patch.groups.iter_mut().find(|g| g.id as usize == id) else {
+        return false;
+    };
+    match field {
+        "gain" => group.gain_db = lerp(value, GAIN_MIN_DB, GAIN_MAX_DB),
+        "pan" => group.pan = value * 2.0 - 1.0,
+        "tune" => group.tune_cents = lerp(value, -GROUP_TUNE_CENTS, GROUP_TUNE_CENTS),
+        "start" => group.start_ms = value * value * GROUP_START_MAX_MS,
+        "attack" => group.envelope.attack_s = lerp_stage(value),
+        "decay" => group.envelope.decay_s = lerp_stage(value),
+        "sustain" => group.envelope.sustain_level = value,
+        "release" => group.envelope.release_s = lerp_stage(value),
+        "mute" => group.muted = value >= 0.5,
+        "solo" => group.soloed = value >= 0.5,
+        _ => return false,
+    }
+    true
+}
+
+fn group_value(patch: &Patch, id: usize, field: &str) -> Option<f32> {
+    let group = patch.groups.iter().find(|g| g.id as usize == id)?;
+    Some(match field {
+        "gain" => unlerp(group.gain_db, GAIN_MIN_DB, GAIN_MAX_DB),
+        "pan" => (group.pan.clamp(-1.0, 1.0) + 1.0) / 2.0,
+        "tune" => unlerp(group.tune_cents, -GROUP_TUNE_CENTS, GROUP_TUNE_CENTS),
+        "start" => (group.start_ms.max(0.0) / GROUP_START_MAX_MS)
+            .sqrt()
+            .min(1.0),
+        "attack" => unlerp_stage(group.envelope.attack_s),
+        "decay" => unlerp_stage(group.envelope.decay_s),
+        "sustain" => group.envelope.sustain_level.clamp(0.0, 1.0),
+        "release" => unlerp_stage(group.envelope.release_s),
+        "mute" => bool_value(group.muted),
+        "solo" => bool_value(group.soloed),
+        _ => return None,
+    })
 }
 
 /// How many positions a sample oscillator's zone chooser has: *any*, then
@@ -1008,7 +1089,18 @@ pub fn value(patch: &Patch, address: &str) -> Option<f32> {
                     };
                     return synth_value(osc, field, zone_choices(&patch.samples, osc));
                 }
+                let frames = layer.playback.end_offset.max(1.0);
+                let share = |at: f64| Some((at / frames).clamp(0.0, 1.0) as f32);
+                let sampled = matches!(layer.source, Source::Sample { .. });
                 return match field {
+                    "start" if sampled => share(layer.playback.start_offset),
+                    "loop_start" if sampled => share(layer.playback.loop_start),
+                    "loop_end" if sampled => share(layer.playback.loop_end),
+                    "zone_tune" if sampled => Some(unlerp(
+                        layer.fine_tune_cents,
+                        -ZONE_TUNE_CENTS,
+                        ZONE_TUNE_CENTS,
+                    )),
                     "gain" => Some(unlerp(layer.gain_db, GAIN_MIN_DB, GAIN_MAX_DB)),
                     "pan" => Some((layer.pan.clamp(-1.0, 1.0) + 1.0) / 2.0),
                     "vel_low" => Some(f32::from(layer.vel_range.0) / 127.0),
@@ -1049,6 +1141,9 @@ pub fn value(patch: &Patch, address: &str) -> Option<f32> {
                     }
                     _ => None,
                 };
+            }
+            if let Some((index, field)) = indexed(address, "patch/group[") {
+                return group_value(patch, index, field);
             }
             None
         }

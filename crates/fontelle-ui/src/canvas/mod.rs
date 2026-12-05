@@ -37,6 +37,7 @@ mod settings_page;
 mod share;
 mod singer_panel;
 mod singer_picker;
+mod soundfont_suite;
 mod spring;
 mod text_entry;
 mod theme_editor;
@@ -332,6 +333,12 @@ pub use singer_picker::{
     PORTRAIT_SIZE, PickerCard, PickerGroup, PickerHit, PickerMove, SingerPickerLayout,
     picker_filter, picker_filter_for, picker_move, singer_picker_hit, singer_picker_layout,
     singer_picker_layout_for,
+};
+pub use soundfont_suite::{
+    SUITE_EDIT, SUITE_HEADER, SUITE_MAX_HEIGHT, SUITE_PAD, SUITE_PICTURE, SUITE_TABS, SUITE_WIDTH,
+    SUITE_ZONE_ROW, SuiteCard, SuiteHit, SuiteLayout, SuitePage, SuiteTab, SuiteZoneRow,
+    suite_controls, suite_drop_line, suite_fraction, suite_hit, suite_landing, suite_layout,
+    suite_window_height,
 };
 pub use spring::{
     APPEAR_SECONDS, ListGlide, MAX_OVERSCROLL, PAGE_SCROLL_STEP, PageKey, PanCoast, SpringScroll,

@@ -62,6 +62,7 @@ fn heap_owning_patch() -> Patch {
                 sample_rate: 44_100,
             });
             Layer {
+                group: 0,
                 source: Source::Sample { file: asset },
                 key_range: (0, 127),
                 vel_range: (0, 127),

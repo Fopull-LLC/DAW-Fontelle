@@ -254,6 +254,13 @@ enum Drag {
     /// A filter block on the audio clip editor, carried by its grip to a new
     /// place in the stack (#63) — moved when it is let go.
     AudioBlock(u32),
+    /// A soundfont layer's card carried by its grip (#64), by layer id.
+    SuiteGrip(u32),
+    /// A layer's start, dragged across its picture.
+    SuiteStart(u32),
+    /// A sample's own start, dragged across its waveform, by its place in
+    /// the patch's layers.
+    SuiteZone(usize),
     /// One on an effect's own panel — a compressor's threshold, say. Its own
     /// variant because it writes to a different place, not because it behaves
     /// differently.
@@ -875,6 +882,9 @@ enum MenuTarget {
     /// Flopsynth's `+ effect` list (`docs/flopsynth-plan.md` §8.5): which
     /// kind to put on the end of the instrument's own chain.
     AddPatchEffect,
+    /// The SoundFont suite's preset picker (#64): `None` adds a layer,
+    /// `Some(id)` puts another preset in that layer's place.
+    SuiteLayer(Option<u32>),
     /// Flopsynth's scale chooser (`docs/flopsynth-next.md` §3.2): one of
     /// `canvas::SCALES`.
     FlopScale,
@@ -1046,7 +1056,8 @@ impl MenuTarget {
             | Self::WaveFormula { .. }
             | Self::WaveActions { .. }
             | Self::PackActions
-            | Self::LoadSound { .. } => Some(EditorKind::Instrument),
+            | Self::LoadSound { .. }
+            | Self::SuiteLayer(_) => Some(EditorKind::Instrument),
             // The mixer is in the main window, so its menus are too.
             Self::AutomateMixer { .. }
             | Self::TrackMenu(_)
@@ -1794,6 +1805,23 @@ pub struct WindowApp {
     /// panel (`docs/vocal-plan.md` §2.5). When `Some`, the instrument window
     /// is the singer panel and [`instrument`](Self::instrument) is its knobs.
     singer_panel: Option<crate::document::SingerPanelView>,
+    /// A soundfont channel as its stack of layers (#64), when the selected
+    /// channel is one. While it is, `instrument` is the page's controls
+    /// ([`crate::canvas::suite_controls`]) and the whole panel waits in
+    /// `suite_full` for the *All controls* tab.
+    suite: Option<crate::document::SoundfontSuiteView>,
+    suite_full: Option<InstrumentView>,
+    suite_page: crate::canvas::SuitePage,
+    suite_scroll: f32,
+    suite_layout: crate::canvas::SuiteLayout,
+    suite_hover: Option<crate::canvas::SuiteHit>,
+    /// A layer carried by its grip, and where the pointer is.
+    suite_carry: Option<(u32, f32)>,
+    /// The picker's rows, and the query they answer: asked of the document
+    /// when what is typed changes, and again each pass while a search of
+    /// the collection is still being read.
+    suite_rows: Vec<crate::document::SuitePresetRow>,
+    suite_rows_for: Option<String>,
     /// Where the singer panel's stage and cards are; its `controls` are
     /// what `instrument_layout` holds while it shows.
     singer_layout: crate::canvas::SingerPanelLayout,
@@ -2884,6 +2912,15 @@ impl WindowApp {
             tabs: editor_tabs(layout.panel.header, &options.theme.metrics),
             instrument: None,
             singer_panel: None,
+            suite: None,
+            suite_full: None,
+            suite_page: crate::canvas::SuitePage::Layers,
+            suite_scroll: 0.0,
+            suite_layout: crate::canvas::SuiteLayout::default(),
+            suite_hover: None,
+            suite_carry: None,
+            suite_rows: Vec::new(),
+            suite_rows_for: None,
             singer_layout: Default::default(),
             singer_scroll: 0.0,
             singer_hover: None,
@@ -4471,6 +4508,7 @@ impl WindowApp {
     /// last note is something moving even though the transport is not.
     fn tick(&mut self) {
         self.follow_automation(false);
+        self.refresh_suite_rows();
         self.poll_welcome();
         self.poll_job();
         self.poll_update_restart();
@@ -4898,6 +4936,8 @@ impl WindowApp {
             // horizontal one.
             Drag::Fader(_) | Drag::Tempo => Some(Pointer::ResizeY),
             Drag::Pan(_)
+            | Drag::SuiteStart(_)
+            | Drag::SuiteZone(_)
             | Drag::AudioRow(_)
             | Drag::FlopWave(_)
             | Drag::FlopMatrix(_)
@@ -4907,7 +4947,8 @@ impl WindowApp {
             | Drag::FlopSlot
             | Drag::FlopRoute
             | Drag::FlopShape
-            | Drag::AudioBlock(_) => Some(Pointer::Grabbing),
+            | Drag::AudioBlock(_)
+            | Drag::SuiteGrip(_) => Some(Pointer::Grabbing),
             // A response is dragged in both axes at once, like a band handle;
             // a sequencer's steps are set by height as the pointer crosses.
             Drag::FlopResponse(_)
@@ -6041,6 +6082,31 @@ impl WindowApp {
         (w, tall.clamp(h, EFFECT_WINDOW_TALLEST))
     }
 
+    /// The instrument window's size for a soundfont's layers (#64): wide
+    /// enough for eight knobs across a card, tall enough for every card up
+    /// to `SUITE_MAX_HEIGHT`, then it scrolls.
+    fn suite_window_size(&self) -> Option<(u32, u32)> {
+        let suite = self.suite.as_ref()?;
+        let controls = self.instrument.as_ref()?;
+        let m = &self.options.theme.metrics;
+        let w = crate::canvas::SUITE_WIDTH;
+        let probe = editor_window_layout(w as f32, 1_000.0, m);
+        let chrome = 1_000.0 - probe.body.height;
+        let full_height = self.suite_full.as_ref().map_or(0.0, |full| {
+            let tall = crate::layout::Rect::new(0.0, 0.0, w as f32, 100_000.0);
+            instrument_layout(tall, m, full).content_height
+        });
+        let h = crate::canvas::suite_window_height(
+            suite,
+            self.suite_page,
+            controls,
+            m,
+            chrome,
+            full_height,
+        );
+        Some((w, h))
+    }
+
     /// The rows the open clip is drawn with — its filter blocks among them.
     fn audio_rows(&self) -> Vec<crate::canvas::AudioField> {
         match &self.audio_clip {
@@ -6437,6 +6503,10 @@ impl WindowApp {
             self.selected_channel,
             self.flopsynth.as_ref().map(|v| v.scale.to_bits()),
             self.singer_panel.is_some(),
+            // A layer added or taken away, or another page (#64).
+            self.suite
+                .as_ref()
+                .map(|v| (v.layers.len(), v.can_add, self.suite_page)),
             self.tune.is_some(),
             self.notepad.is_some(),
             self.disgusting_beat.is_some(),
@@ -6514,6 +6584,10 @@ impl WindowApp {
             .flatten();
         // A vocal track's instrument is the singer panel, its own shape.
         let singer = kind == EditorKind::Instrument && self.singer_panel.is_some();
+        // A soundfont's layers: as wide as eight knobs, as tall as the stack.
+        let suite = (kind == EditorKind::Instrument && !singer && flop_size.is_none())
+            .then(|| self.suite_window_size())
+            .flatten();
         // A grid of knobs opens tall enough to show all of them: the generic
         // panel does not scroll, and Master's six sections ran off the
         // bottom of the fixed 720×420 (seen on `:99`, 2026-11-12).
@@ -6522,6 +6596,7 @@ impl WindowApp {
             .flatten();
         let (w, h) = match (flop_size, tune, notepad, disgusting_beat) {
             _ if singer => crate::canvas::SINGER_PANEL_SIZE,
+            _ if suite.is_some() => suite.unwrap_or_default(),
             (Some(size), _, _, _) => size,
             (_, true, _, _) => crate::layout::TUNE_SIZE,
             (_, _, true, _) => crate::layout::NOTEPAD_SIZE,
@@ -6771,6 +6846,21 @@ impl WindowApp {
                         },
                     };
                     self.instrument_layout = match (&self.instrument, &self.singer_panel) {
+                        // A soundfont's layers (#64): its cells, in its
+                        // cards, read by the same gestures.
+                        (Some(view), None) if self.suite.is_some() => {
+                            let suite = self.suite.as_ref().expect("checked");
+                            self.suite_layout = crate::canvas::suite_layout(
+                                body,
+                                &m,
+                                suite,
+                                self.suite_page,
+                                view,
+                                self.suite_scroll,
+                            );
+                            self.suite_scroll = self.suite_layout.scroll;
+                            self.suite_layout.controls.clone()
+                        }
                         // The singer panel: its cells, in its cards — the
                         // gestures read `instrument_layout` either way.
                         (Some(view), Some(singer)) => {
@@ -7078,6 +7168,14 @@ impl WindowApp {
             // window — three rows of knobs a notch would be too far.
             if kind == EditorKind::Instrument && self.singer_panel.is_some() {
                 self.singer_scroll = (self.singer_scroll - steps * 40.0).max(0.0);
+                self.relayout_editors();
+            }
+            // And a soundfont's stack of layers, once it is taller (#64).
+            if kind == EditorKind::Instrument
+                && self.suite.is_some()
+                && self.suite_page != crate::canvas::SuitePage::Controls
+            {
+                self.suite_scroll = (self.suite_scroll - steps * 40.0).max(0.0);
                 self.relayout_editors();
             }
             // The clip window's rows, under its waveform, once a filter
@@ -7423,6 +7521,14 @@ impl WindowApp {
                     }
                 }
             },
+            EditorKind::Instrument if self.suite.is_some() => match button {
+                MouseButton::Left => {
+                    if !self.press_suite(x, y) {
+                        self.press_instrument(x, y);
+                    }
+                }
+                MouseButton::Right => self.press_instrument_menu(x, y),
+            },
             EditorKind::Instrument => match button {
                 MouseButton::Left => self.press_instrument(x, y),
                 // *"i want to be able to right click on a knob and select
@@ -7532,6 +7638,10 @@ impl WindowApp {
                     .singer_panel
                     .as_ref()
                     .and_then(|_| crate::canvas::singer_panel_hit(&self.singer_layout, x, y));
+                self.suite_hover = self
+                    .suite
+                    .as_ref()
+                    .and_then(|_| crate::canvas::suite_hit(&self.suite_layout, x, y));
             }
             // DisgustingBeat's lanes, checked first for the same reason.
             EditorKind::Effect if self.disgusting_beat.is_some() => {
@@ -8042,6 +8152,36 @@ impl WindowApp {
                     hover: self.hover_param,
                     active: self.knob.map(|(which, _, _)| which),
                     hover_hit: self.singer_hover,
+                })
+            }
+            EditorKind::Instrument if self.suite.is_some() && self.instrument.is_some() => {
+                let (Some(view), Some(controls)) = (self.suite.as_ref(), self.instrument.as_ref())
+                else {
+                    return;
+                };
+                let controls_page = self.suite_page == crate::canvas::SuitePage::Controls;
+                EditorWindowChrome::Suite(crate::render::soundfont_suite::SuiteChrome {
+                    layout: self.suite_layout.clone(),
+                    view,
+                    controls,
+                    page: self.suite_page,
+                    hover: self.hover_param,
+                    active: self.knob.map(|(which, _, _)| which),
+                    hover_hit: self.suite_hover,
+                    carried: self.suite_carry.map(|(id, _)| id),
+                    drop_line: self.suite_carry.and_then(|(_, y)| {
+                        let landing = crate::canvas::suite_landing(&self.suite_layout, y);
+                        crate::canvas::suite_drop_line(&self.suite_layout, landing)
+                    }),
+                    panel: controls_page.then(|| InstrumentChrome {
+                        layout: self.instrument_layout.clone(),
+                        view: controls,
+                        hover: self.hover_param,
+                        active: self.knob.map(|(which, _, _)| which),
+                        hover_preset: self.hover_preset,
+                        hover_key: None,
+                        meter: None,
+                    }),
                 })
             }
             EditorKind::Instrument if self.instrument.is_none() => {
@@ -8615,7 +8755,34 @@ impl WindowApp {
             self.singer_scroll = 0.0;
         }
         self.singer_panel = singer_panel;
+        let suite = doc.soundfont_suite();
         self.selected_kind = doc.channel_kind(doc.selected_channel());
+        // A soundfont's layers (#64): the page's controls stand in for the
+        // panel, which waits for the *All controls* tab. A page naming a
+        // layer that has gone goes back to the layers; a channel that is no
+        // longer a soundfont starts the next one at the top.
+        match &suite {
+            Some(view) => {
+                if let crate::canvas::SuitePage::Samples(id) = self.suite_page
+                    && !view.layers.iter().any(|l| l.id == id)
+                {
+                    self.suite_page = crate::canvas::SuitePage::Layers;
+                }
+                self.suite_full = self.instrument.take();
+                self.instrument = self
+                    .suite_full
+                    .as_ref()
+                    .map(|full| crate::canvas::suite_controls(view, self.suite_page, full));
+            }
+            None => {
+                if self.suite.is_some() {
+                    self.suite_page = crate::canvas::SuitePage::Layers;
+                    self.suite_scroll = 0.0;
+                }
+                self.suite_full = None;
+            }
+        }
+        self.suite = suite;
         self.flopsynth = doc.flopsynth_showing(
             self.flop_page,
             crate::canvas::FlopsynthShowing {
@@ -10259,6 +10426,15 @@ impl WindowApp {
             }
         }
 
+        // A soundfont's layers' own words (#64).
+        if self.is_editor_open(EditorKind::Instrument)
+            && let Some(view) = &self.suite
+        {
+            for s in crate::render::soundfont_suite::suite_strings(view, self.suite_page) {
+                self.labels.ensure(&s, &font, &mut self.text);
+            }
+        }
+
         // Both panels of knobs: the instrument's, and the one an effect that is
         // not an EQ opens. Same shape, same captions to shape.
 
@@ -11541,6 +11717,12 @@ impl WindowApp {
                 } else if kind == EditorKind::Instrument && self.singer_panel.is_some() {
                     self.singer_scroll = (self.singer_scroll + py).max(0.0);
                     self.relayout_editors();
+                } else if kind == EditorKind::Instrument
+                    && self.suite.is_some()
+                    && self.suite_page != crate::canvas::SuitePage::Controls
+                {
+                    self.suite_scroll = (self.suite_scroll + py).max(0.0);
+                    self.relayout_editors();
                 } else {
                     // Whatever the wheel scrolls there, a notch at a time.
                     let (nx, ny) = whole(self, (px, py), (40.0, 40.0));
@@ -12201,6 +12383,12 @@ impl WindowApp {
                 self.audio_block_drag = Some((id, y));
                 self.redraw_editor(EditorKind::AudioClip);
             }
+            Drag::SuiteGrip(id) => {
+                self.suite_carry = Some((id, y));
+                self.redraw_editor(EditorKind::Instrument);
+            }
+            Drag::SuiteStart(id) => self.drag_suite_start(id, x),
+            Drag::SuiteZone(layer) => self.drag_suite_zone(layer, x),
             Drag::InsertKnob => self.drag_insert_knob(y),
             Drag::TuneKnob => self.drag_tune_knob(y),
             Drag::DisgustingBeatCurve => self.drag_disgusting_beat(x, y),
@@ -13516,6 +13704,12 @@ impl WindowApp {
         {
             self.land_audio_block(id, y);
         }
+        if let Drag::SuiteGrip(id) = self.drag
+            && let Some((_, y)) = self.suite_carry
+        {
+            self.land_suite_layer(id, y);
+        }
+        self.suite_carry = None;
         self.audio_block_drag = None;
         self.audio_knob = None;
         self.drag = Drag::None;
@@ -15911,6 +16105,274 @@ impl WindowApp {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------- the soundfont suite ---
+
+    /// A press on the suite's own chrome (#64): a tab, a layer's header, its
+    /// picture, *Click to edit samples*, *+ Add layer*, *Back*, a sample's
+    /// waveform. `false` when it landed on none of them — a knob, then.
+    fn press_suite(&mut self, x: f32, y: f32) -> bool {
+        use crate::canvas::{SuiteHit, SuitePage, SuiteTab};
+        use crate::document::SuiteEdit;
+        let Some(hit) = crate::canvas::suite_hit(&self.suite_layout, x, y) else {
+            return false;
+        };
+        match hit {
+            SuiteHit::Tab(SuiteTab::Layers) | SuiteHit::Back => {
+                self.set_suite_page(SuitePage::Layers);
+            }
+            SuiteHit::Tab(SuiteTab::Controls) => self.set_suite_page(SuitePage::Controls),
+            SuiteHit::Edit(id) => self.set_suite_page(SuitePage::Samples(id)),
+            SuiteHit::Add => {
+                let near = self.suite_layout.add;
+                self.open_suite_picker(None, near);
+            }
+            SuiteHit::Name(id) => {
+                if let Some(near) = self.suite_layout.rect_of(hit) {
+                    self.open_suite_picker(Some(id), near);
+                }
+            }
+            SuiteHit::Mute(id) | SuiteHit::Solo(id) => {
+                let Some((_, layer)) = self.suite_layer(id) else {
+                    return true;
+                };
+                let mute = matches!(hit, SuiteHit::Mute(_));
+                let on = if mute { layer.muted } else { layer.soloed };
+                let field = if mute { "mute" } else { "solo" };
+                let address =
+                    fontelle_types::ParamAddress::new(format!("patch/group[{id}]/{field}"));
+                // One press, one undo: a gesture either side of it.
+                if let Some(doc) = &mut self.options.document {
+                    doc.end_gesture();
+                }
+                self.set_param(&address, if on { 0.0 } else { 1.0 });
+                if let Some(doc) = &mut self.options.document {
+                    doc.end_gesture();
+                }
+            }
+            SuiteHit::Remove(id) => self.suite_edit(SuiteEdit::RemoveLayer { id }),
+            SuiteHit::Grip(id) => {
+                self.drag = Drag::SuiteGrip(id);
+                self.suite_carry = Some((id, y));
+            }
+            SuiteHit::Overview(id) => {
+                self.drag = Drag::SuiteStart(id);
+                self.drag_suite_start(id, x);
+            }
+            SuiteHit::Zone(layer) => {
+                self.drag = Drag::SuiteZone(layer);
+                self.drag_suite_zone(layer, x);
+            }
+        }
+        self.redraw_editor(EditorKind::Instrument);
+        true
+    }
+
+    /// Layer `id`'s place in the stack, and the layer.
+    fn suite_layer(&self, id: u32) -> Option<(usize, crate::document::SuiteLayerView)> {
+        let view = self.suite.as_ref()?;
+        let at = view.layers.iter().position(|l| l.id == id)?;
+        Some((at, view.layers[at].clone()))
+    }
+
+    /// Another page: its controls stand in for the last one's, from the
+    /// top.
+    fn set_suite_page(&mut self, page: crate::canvas::SuitePage) {
+        self.suite_page = page;
+        self.suite_scroll = 0.0;
+        if let (Some(view), Some(full)) = (&self.suite, &self.suite_full) {
+            self.instrument = Some(crate::canvas::suite_controls(view, page, full));
+        }
+        self.hover_param = None;
+        self.suite_hover = None;
+        self.relayout_editors();
+        self.redraw_editor(EditorKind::Instrument);
+    }
+
+    /// One change to the stack, through the document; what went wrong, if
+    /// anything did, on the status line.
+    fn suite_edit(&mut self, edit: crate::document::SuiteEdit) {
+        let Some(doc) = &mut self.options.document else {
+            return;
+        };
+        if let Err(e) = doc.suite_edit(edit) {
+            self.status = e;
+            self.tree.invalidate(BROWSER);
+        }
+        self.tree.invalidate(PANEL);
+        self.tree.invalidate(RACK);
+        self.refresh_title();
+    }
+
+    /// The layer's start where the pointer is across its picture: the
+    /// picture spans `span_ms`, and the knob's travel is squared.
+    fn drag_suite_start(&mut self, id: u32, x: f32) {
+        let Some(card) = self.suite_layout.cards.iter().find(|c| c.id == id).copied() else {
+            return;
+        };
+        let Some((_, layer)) = self.suite_layer(id) else {
+            return;
+        };
+        let ms = crate::canvas::suite_fraction(card.picture, x) * layer.span_ms;
+        let value = (ms / layer.start_max_ms.max(1.0)).sqrt().clamp(0.0, 1.0);
+        let address = fontelle_types::ParamAddress::new(format!("patch/group[{id}]/start"));
+        self.set_param(&address, value);
+        self.redraw_editor(EditorKind::Instrument);
+    }
+
+    /// A sample's own start where the pointer is across its waveform.
+    fn drag_suite_zone(&mut self, layer: usize, x: f32) {
+        let Some(row) = self
+            .suite_layout
+            .zones
+            .iter()
+            .find(|z| z.layer == layer)
+            .copied()
+        else {
+            return;
+        };
+        let value = crate::canvas::suite_fraction(row.picture, x);
+        let address = fontelle_types::ParamAddress::new(format!("patch/layer[{layer}]/start"));
+        self.set_param(&address, value);
+        self.redraw_editor(EditorKind::Instrument);
+    }
+
+    /// A carried layer let go at `y`: moved to where its line was drawn.
+    fn land_suite_layer(&mut self, id: u32, y: f32) {
+        let Some((from, _)) = self.suite_layer(id) else {
+            return;
+        };
+        let landing = crate::canvas::suite_landing(&self.suite_layout, y);
+        let to = if landing > from { landing - 1 } else { landing };
+        if to != from {
+            self.suite_edit(crate::document::SuiteEdit::MoveLayer { id, to });
+        }
+    }
+
+    /// The window an editor of `kind` is drawn in, whether a real one or a
+    /// test's.
+    fn editor_body_of(&self, kind: EditorKind) -> Option<crate::layout::Rect> {
+        self.editors
+            .iter()
+            .map(|e| (e.kind, e.panel.body))
+            .chain(self.windowless.iter().copied())
+            .find(|(k, _)| *k == kind)
+            .map(|(_, body)| body)
+    }
+
+    /// The preset picker, under `near`: `None` adds a layer, `Some(id)`
+    /// replaces that one.
+    fn open_suite_picker(&mut self, replacing: Option<u32>, near: crate::layout::Rect) {
+        let Some(bounds) = self.editor_body_of(EditorKind::Instrument) else {
+            return;
+        };
+        self.menu_filter.clear();
+        self.suite_rows_for = None;
+        self.fetch_suite_rows();
+        self.open_menu(
+            MenuTarget::SuiteLayer(replacing),
+            near.x,
+            near.bottom(),
+            bounds,
+        );
+    }
+
+    /// Asks the document for the rows what is typed now finds.
+    fn fetch_suite_rows(&mut self) {
+        let query = self.menu_filter.text().trim().to_string();
+        if let Some(doc) = &mut self.options.document {
+            self.suite_rows = doc.suite_preset_rows(&query);
+        }
+        self.suite_rows_for = Some(query);
+    }
+
+    /// Once a pass while the picker is open: the rows again if what is
+    /// typed has changed, or while a search of the collection has found
+    /// nothing yet — the collection is read on a thread, and a search typed
+    /// before it is done would otherwise stay empty.
+    fn refresh_suite_rows(&mut self) {
+        if !matches!(self.menu, Some((MenuTarget::SuiteLayer(_), _))) {
+            return;
+        }
+        let query = self.menu_filter.text().trim().to_string();
+        let stale = self.suite_rows_for.as_deref() != Some(query.as_str());
+        // Not only while nothing is found: the collection is read a file at
+        // a time, and the first hit is often a loose fuzzy one with the real
+        // font not read yet (seen on `:99` — "zelda" stopping at a drum kit).
+        let searching = self
+            .options
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.suite_searching());
+        let waiting = !query.is_empty() && (self.suite_rows.is_empty() || searching);
+        if !stale && !waiting {
+            return;
+        }
+        let before = self.suite_rows.clone();
+        self.fetch_suite_rows();
+        if stale || self.suite_rows != before {
+            self.relayout_menu();
+        }
+    }
+
+    /// The picker's rows: a heading carrying what is typed, then a preset a
+    /// row.
+    fn suite_menu(&self, replacing: Option<u32>) -> Vec<crate::canvas::MenuEntry> {
+        use crate::canvas::MenuEntry;
+        let title = if replacing.is_some() {
+            "Replace layer"
+        } else {
+            "Add layer"
+        };
+        let typed = self.menu_filter.text().trim();
+        let mut entries = vec![MenuEntry::disabled(if typed.is_empty() {
+            format!("{title} \u{2014} type to search every soundfont")
+        } else {
+            format!("{title} \u{2014} {typed}")
+        })];
+        entries.extend(
+            self.suite_rows
+                .iter()
+                .map(|row| MenuEntry::new(row.label.clone())),
+        );
+        if self.suite_rows.is_empty() {
+            entries.push(MenuEntry::disabled(if typed.is_empty() {
+                "no soundfonts in the collection yet"
+            } else {
+                "searching\u{2026}"
+            }));
+        }
+        entries
+    }
+
+    /// Row `index` of the picker chosen: the layer added, or put in place.
+    fn choose_suite_row(&mut self, replacing: Option<u32>, index: usize) {
+        use crate::document::SuiteEdit;
+        let Some(row) = index
+            .checked_sub(1)
+            .and_then(|i| self.suite_rows.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.suite_edit(match replacing {
+            None => SuiteEdit::AddLayer {
+                file: row.file,
+                preset: row.preset,
+            },
+            Some(id) => SuiteEdit::ReplaceLayer {
+                id,
+                file: row.file,
+                preset: row.preset,
+            },
+        });
+        // A layer just added is scrolled to, with the button under it.
+        if replacing.is_none() {
+            self.suite_scroll = f32::MAX;
+        }
+        self.menu_filter.clear();
+        self.relayout_editors();
     }
 
     /// The control at `which` on Flopsynth's window, if it is still there.
@@ -22158,6 +22620,7 @@ impl WindowApp {
                 entries.push(MenuEntry::new(crate::render::NEW_CATEGORY).after_rule());
                 entries
             }
+            MenuTarget::SuiteLayer(replacing) => self.suite_menu(*replacing),
             MenuTarget::AddPatchEffect => self
                 .patch_effect_rows()
                 .into_iter()
@@ -22702,6 +23165,9 @@ impl WindowApp {
     /// menu reopening it, which is a rule about clicking and nothing to do
     /// with typing.
     fn relayout_menu(&mut self) {
+        if matches!(self.menu, Some((MenuTarget::SuiteLayer(_), _))) {
+            self.fetch_suite_rows();
+        }
         let Some((target, _)) = self.menu.take() else {
             return;
         };
@@ -22814,6 +23280,8 @@ impl WindowApp {
                         | MenuTarget::ChangeInstrument(_)
                         | MenuTarget::AddEffect(_)
                         | MenuTarget::AddPatchEffect
+                        // And a whole collection of soundfonts (#64).
+                        | MenuTarget::SuiteLayer(_)
                 )
             )
         {
@@ -22844,6 +23312,7 @@ impl WindowApp {
                             | MenuTarget::AddEffect(_)
                             | MenuTarget::AddPatchEffect
                             | MenuTarget::PluginPicker(_)
+                            | MenuTarget::SuiteLayer(_)
                     )
                 ) =>
             {
@@ -24037,6 +24506,9 @@ impl WindowApp {
                     Ok(said) | Err(said) => said,
                 };
                 self.after_preset_change();
+            }
+            (MenuTarget::SuiteLayer(replacing), index) => {
+                self.choose_suite_row(*replacing, index);
             }
             (MenuTarget::AddPatchEffect, index) => {
                 // Through the rows as shown, typed-into or not.
@@ -29609,6 +30081,18 @@ impl WindowApp {
         // And a tip waiting out its dwell, for exactly the same reason: the
         // pointer coming to rest is the *last* event, so nothing else will
         // wake the window to draw the tip that rest earned.
+        // The layer picker, while the collection it searches is still being
+        // read: its rows fill in as the files are (#64).
+        if matches!(self.menu, Some((MenuTarget::SuiteLayer(_), _)))
+            && self
+                .options
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.suite_searching())
+        {
+            let due = now + std::time::Duration::from_millis(100);
+            wake = Some(wake.map_or(due, |w| w.min(due)));
+        }
         if self.hover_tip.is_some() && self.due_tip().is_none() {
             let due = self.hover_since + crate::tooltip::TOOLTIP_DELAY;
             wake = Some(wake.map_or(due, |w| w.min(due)));

@@ -19,8 +19,9 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
-**2026-12-04 — the board's twelve (#51–#62), Stretch mode, left edges,
-the beta invite, the interface scale (not released).** Ty filed #51–#62 on
+**2026-12-04/05 — the board's #51–#64 (the filter stack and the SoundFont
+player suite among them), Stretch mode, left edges, the beta invite, the
+interface scale (not released).** Ty filed #51–#62 on
 the issue board (relayed by agent W), and asked in session for a one-time
 beta invitation, left-edge clip drags, and *"i just want the process of
 audio editing to feel much more intuitive currently it feels like i'm
@@ -134,6 +135,34 @@ fighting the program."*
   `fontelle-types/tests/clip_filters.rs`, `fontelle-app/tests/clip_filter_stack.rs`,
   and additions to the engine, sequencer, model and UI `audio_clips` /
   `audio_editor` tests. Seen on `:99`.
+- **#64, the SoundFont player suite** (2026-12-05, W relaying the board:
+  *"an instrument holds a stack of SoundFont layers … a layer overview …
+  'Click to edit samples' … a sample detail view … a real instrument window
+  with visuals instead of a wall of knobs"*; Ty: both #63 and #64 in full
+  before the beta). Design: `docs/soundfont-suite.md` §6. `Patch::groups`
+  is the stack (`LayerGroup`: name, gain, pan, tune, start in ms, its own
+  amp envelope, mute, solo; at most 8), and each zone names its layer
+  (`Layer::group`). With no groups a patch plays as it always did; the
+  first suite edit makes layer 0 of every zone. The voice keeps one
+  envelope per layer in a fixed array. Knobs are `patch/group[<id>]/…`, by
+  **id**, so a lane follows its layer through a reorder, and a new layer
+  never takes an id a lane still names. A zone's own `start`, `loop_start`,
+  `loop_end` and `zone_tune` are addressable too. Host: `fontelle-app/src/suite.rs`
+  (add from any font in the bank, replace keeping level/pan/tune/start,
+  remove, move; pictures cached per sample). Window: a soundfont channel
+  opens on **Layers** (instrument card, a card per layer with grip, name →
+  picker, M, S, bin, eight knobs and the averaged picture with a draggable
+  start, *Click to edit samples*, *+ Add layer*) with the old panel under
+  **All controls**; the Samples page lists every zone with its ranges,
+  waveform, draggable start and knobs. Never a write to the `.sf2`; every
+  stack change one undo; **format 4**. Found on `:99` and fixed with tests:
+  a channel that never said its kind (`--play-sf2`, older songs) opened on
+  the old wall (now recognised by its `.sf2` files); the picture ended at
+  the longest sample, squeezing a kit into a third (now where the average
+  dies away); the picker stopped at a loose fuzzy hit while the index was
+  still reading; *All controls* offered an amp envelope a stack does not
+  play. Tests: `fontelle-core/tests/layer_groups.rs`,
+  `fontelle-app/tests/soundfont_suite.rs`, `soundfont_suite_window.rs`.
 - **#61** knobs under automation move as the song plays.
 - **#62** a seek during playback fades the old place out before the new one
   comes in (`tests/declick.rs`).

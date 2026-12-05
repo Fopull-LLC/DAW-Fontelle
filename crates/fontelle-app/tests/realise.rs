@@ -62,6 +62,7 @@ fn flat_patch(library: &mut SampleLibrary, name: &str, level: f32) -> Patch {
     };
     Patch {
         layers: vec![Layer {
+            group: 0,
             source: Source::Sample { file: asset },
             key_range: (0, 127),
             vel_range: (0, 127),

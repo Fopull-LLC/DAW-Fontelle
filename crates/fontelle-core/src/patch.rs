@@ -61,6 +61,67 @@ pub struct Layer {
     pub playback: PlaybackConfig,
     pub gain_db: f32,
     pub pan: f32,
+    /// Which [`LayerGroup`] this zone belongs to, by its id (board report
+    /// #64). Read only when the patch has groups; 0 on every zone written
+    /// before them.
+    pub group: u32,
+}
+
+/// The most layers a soundfont instrument stacks (#64). A voice keeps one
+/// envelope per layer in a fixed array, so this is a bound on the audio
+/// thread as well as on the panel.
+pub const MAX_LAYER_GROUPS: usize = 8;
+
+/// One layer of a soundfont instrument (board report #64,
+/// `docs/soundfont-suite.md` §6): the zones of one font's preset, with
+/// settings of its own on top of each zone's.
+///
+/// A patch with no groups plays as every patch always has. A zone whose
+/// `group` names no group here plays as if there were none — on the
+/// patch's own envelope, with nothing added.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerGroup {
+    /// Kept by a reorder and never handed out again, so a zone stays in its
+    /// layer whatever happens to the others.
+    pub id: u32,
+    /// What its header says: the font and the preset.
+    pub name: String,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub tune_cents: f32,
+    /// Added to every zone's own start. In milliseconds rather than frames
+    /// because one layer can hold recordings at different rates, and "40 ms
+    /// in" means the same thing on each.
+    #[serde(default)]
+    pub start_ms: f32,
+    /// This layer's amp envelope, in place of the patch's.
+    pub envelope: fontelle_dsp::EnvelopeConfig,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub soloed: bool,
+}
+
+impl Default for LayerGroup {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            gain_db: 0.0,
+            pan: 0.0,
+            tune_cents: 0.0,
+            start_ms: 0.0,
+            envelope: fontelle_dsp::EnvelopeConfig {
+                sustain_level: 1.0,
+                ..Default::default()
+            },
+            muted: false,
+            soloed: false,
+        }
+    }
 }
 
 /// How an LFO relates to the notes it plays under.
@@ -625,6 +686,10 @@ pub struct Patch {
     pub walk: crate::mod_sources::RandomWalk,
     /// The two step sequencers', the same way.
     pub sequencers: [crate::mod_sources::StepSequencer; 2],
+    /// The soundfont layers the zones are stacked in (#64), in the order
+    /// the panel shows them. Empty for every patch that has not been
+    /// edited as a stack, which plays exactly as before.
+    pub groups: Vec<LayerGroup>,
 }
 
 /// The **blank instrument**: three oscillators, an amplitude envelope with a
@@ -660,6 +725,7 @@ pub struct Patch {
 impl Patch {
     pub fn basic_synth() -> Self {
         let osc = |kind: fontelle_dsp::OscKind, root_key: u8, gain_db: f32, cents: f32| Layer {
+            group: 0,
             source: Source::Oscillator(kind),
             // Every key, always: an oscillator has no recorded range to run
             // out of, and a blank instrument with holes in the keyboard would
@@ -676,6 +742,7 @@ impl Patch {
             pan: 0.0,
         };
         Self {
+            groups: Vec::new(),
             layers: vec![
                 osc(fontelle_dsp::OscKind::Saw, 60, -14.0, 0.0),
                 osc(fontelle_dsp::OscKind::Square, 72, SILENT_DB, 0.0),
@@ -751,6 +818,7 @@ impl Default for Patch {
     /// different about it, which is what keeps a preset recipe readable.
     fn default() -> Self {
         Self {
+            groups: Vec::new(),
             layers: Vec::new(),
             filters: [FilterSlot::default(); 2],
             envelopes: vec![EnvelopeConfig::default()],

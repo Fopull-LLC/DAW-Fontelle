@@ -19,6 +19,7 @@ mod analyze_pages;
 mod bridge;
 mod people;
 pub mod singer_panel;
+pub mod soundfont_suite;
 mod theme_editor;
 pub mod vocal;
 
@@ -3486,6 +3487,9 @@ pub fn draw_editor_window(
         EditorWindowChrome::Singer(singer) => {
             singer_panel::draw_singer_panel(scene, theme, labels, singer)
         }
+        EditorWindowChrome::Suite(suite) => {
+            soundfont_suite::draw_soundfont_suite(scene, theme, labels, suite)
+        }
 
         EditorWindowChrome::Flopsynth(flopsynth) => {
             draw_flopsynth(scene, theme, labels, flopsynth);
@@ -4275,6 +4279,9 @@ pub enum EditorWindowChrome<'a> {
     /// singer on a stage over cards of controls. Its own variant for the
     /// reason Flopsynth's is one — a stage with a portrait is not a grid.
     Singer(singer_panel::SingerChrome<'a>),
+    /// **A soundfont channel's layers** (#64): a stack of cards with a
+    /// picture each, then a page of the layer's samples.
+    Suite(soundfont_suite::SuiteChrome<'a>),
     /// A channel with nothing to show, saying what it is waiting for — see
     /// [`no_instrument_text`].
     EmptyInstrument(&'a str),

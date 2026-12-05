@@ -278,6 +278,7 @@ fn build_layer(
 
     Ok((
         Layer {
+            group: 0,
             source: Source::Sample { file: asset },
             key_range: gen_range(zone, GeneratorType::KeyRange).unwrap_or((0, 127)),
             vel_range: gen_range(zone, GeneratorType::VelRange).unwrap_or((0, 127)),

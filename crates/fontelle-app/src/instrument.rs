@@ -80,13 +80,17 @@ pub use fontelle_core::patch_params::{
 /// a knob you can right-click and cannot automate, and the lane would be made,
 /// drawn, saved and silent. See `realise`, which is the caller.
 pub fn patch_addresses(patch: &Patch) -> Vec<String> {
-    describe("", patch, 0.0, 0.0)
+    let mut addresses: Vec<String> = describe("", patch, 0.0, 0.0)
         .groups
         .iter()
         .flat_map(|group| group.params.iter())
         .map(|param| param.address.as_str().to_string())
         .filter(|address| address.starts_with("patch/"))
-        .collect()
+        .collect();
+    // And a soundfont's layers' knobs, which are drawn by the suite
+    // (`crate::suite`) rather than by `describe`, and are automated the same.
+    addresses.extend(crate::suite::group_addresses(patch));
+    addresses
 }
 
 // -------------------------------------------------------------- the view ---
@@ -199,8 +203,10 @@ pub fn describe(title: &str, patch: &Patch, gain_db: f32, pan: f32) -> Instrumen
     }
 
     // The amp envelope is the first one, by the same convention the importer
-    // and the mod matrix use.
-    if let Some(env) = patch.envelopes.first() {
+    // and the mod matrix use. Not on a soundfont that is a stack of layers
+    // (#64): each layer's own envelope is the one heard there, so this one
+    // would be a knob that moves nothing.
+    if let Some(env) = patch.envelopes.first().filter(|_| patch.groups.is_empty()) {
         groups.push(InstrumentGroup {
             name: "Amp envelope".to_string(),
             params: vec![
@@ -319,6 +325,11 @@ pub fn describe(title: &str, patch: &Patch, gain_db: f32, pan: f32) -> Instrumen
         groups.push(InstrumentGroup {
             name: match (all_oscillators, patch.layers.len()) {
                 (true, _) => "Oscillators".to_string(),
+                // A stack's layers are the suite's; these are its zones.
+                (false, n) if !patch.groups.is_empty() && n > shown => {
+                    format!("Zones (first {shown} of {n})")
+                }
+                _ if !patch.groups.is_empty() => "Zones".to_string(),
                 (false, n) if n > shown => format!("Layers (first {shown} of {n})"),
                 _ => "Layers".to_string(),
             },
@@ -353,7 +364,7 @@ fn oversampling_param(address: &str, label: &str, at: Oversampling) -> Instrumen
     )
 }
 
-fn param(
+pub(crate) fn param(
     address: &str,
     label: &str,
     value: f32,
@@ -386,7 +397,7 @@ fn on_off(on: bool) -> String {
     if on { "on" } else { "off" }.to_string()
 }
 
-fn seconds(value: f32) -> String {
+pub(crate) fn seconds(value: f32) -> String {
     if value < 0.001 {
         "0 ms".to_string()
     } else if value < 1.0 {
@@ -404,7 +415,7 @@ fn hertz(value: f32) -> String {
     }
 }
 
-fn pan_display(pan: f32) -> String {
+pub(crate) fn pan_display(pan: f32) -> String {
     let pan = pan.clamp(-1.0, 1.0);
     match (pan * 100.0).round() as i32 {
         0 => "centre".to_string(),

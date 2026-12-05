@@ -117,6 +117,14 @@ struct StoredLayer {
     playback: PlaybackConfig,
     gain_db: f32,
     pan: f32,
+    /// The zone's layer (#64). Left out at 0, so a patch with no layers
+    /// writes as it always did.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    group: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// One [`UserWavetable`] as a patch file holds it.
@@ -337,6 +345,9 @@ struct StoredPatch {
     walk: crate::mod_sources::RandomWalk,
     #[serde(default, skip_serializing_if = "is_default")]
     sequencers: [crate::mod_sources::StepSequencer; 2],
+    /// The soundfont layers (#64), left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<crate::patch::LayerGroup>,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -407,6 +418,7 @@ impl Patch {
                     playback: layer.playback,
                     gain_db: layer.gain_db,
                     pan: layer.pan,
+                    group: layer.group,
                 })
                 .collect(),
             filters: self.filters,
@@ -423,6 +435,7 @@ impl Patch {
             chaos: self.chaos,
             walk: self.walk,
             sequencers: self.sequencers,
+            groups: self.groups.clone(),
         };
 
         Ok(PatchData {
@@ -500,6 +513,7 @@ impl Patch {
                 playback: layer.playback,
                 gain_db: layer.gain_db,
                 pan: layer.pan,
+                group: layer.group,
             });
         }
 
@@ -527,6 +541,7 @@ impl Patch {
             chaos: stored.chaos,
             walk: stored.walk,
             sequencers: stored.sequencers,
+            groups: stored.groups,
         };
         // A Flopsynth row gets every slot the strip shows, whatever the
         // file carried — see `fill_modulator_slots`; the writer above trims
@@ -684,6 +699,7 @@ mod tests {
         Patch {
             layers: vec![
                 Layer {
+                    group: 0,
                     source: Source::Sample { file: asset },
                     key_range: (24, 96),
                     vel_range: (7, 120),
@@ -704,6 +720,7 @@ mod tests {
                     pan: -0.75,
                 },
                 Layer {
+                    group: 0,
                     source: Source::Oscillator(OscKind::Square),
                     key_range: (0, 23),
                     vel_range: (1, 127),

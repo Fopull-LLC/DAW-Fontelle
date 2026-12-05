@@ -233,6 +233,7 @@ mod tests {
 
     fn synth_layer(id: WavetableId) -> Layer {
         Layer {
+            group: 0,
             source: Source::Synth(SynthOsc {
                 source: SynthSource::Table(id),
                 ..SynthOsc::default()

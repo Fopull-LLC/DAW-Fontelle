@@ -430,7 +430,19 @@ impl Project {
             .map(|c| &c.source)
             .chain(self.prefabs.values().map(|p| &p.source))
             .any(|source| matches!(source, crate::ClipSource::Audio(d) if !d.filters.is_empty()));
-        if stacked {
+        // A soundfont's stack of layers (board report #64), in the same
+        // format: a format-3 build would play every zone with no layer's
+        // level, envelope or mute, and save the song back without them.
+        // `groups` is only written when there are any.
+        let layered = self.channels.values().any(|c| {
+            c.patch_data.as_ref().is_some_and(|data| {
+                data.body
+                    .get("groups")
+                    .and_then(|g| g.as_array())
+                    .is_some_and(|g| !g.is_empty())
+            })
+        });
+        if stacked || layered {
             4
         } else if expression || styled || !self.frozen.is_empty() {
             3

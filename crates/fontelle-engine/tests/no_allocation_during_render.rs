@@ -70,6 +70,7 @@ fn build_graph_with(stereo_mixer: bool) -> CompiledGraph {
     };
     let patch = Patch {
         layers: vec![Layer {
+            group: 0,
             source: Source::Sample { file: asset },
             key_range: (0, 127),
             vel_range: (0, 127),

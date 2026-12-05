@@ -34,6 +34,7 @@ pub fn slice_patch(file: AssetId, layout: &SlicerPatch) -> fontelle_core::Patch 
         .zones
         .iter()
         .map(|zone| fontelle_core::Layer {
+            group: 0,
             source: fontelle_core::Source::Sample { file },
             key_range: zone.key_range,
             vel_range: (0, 127),

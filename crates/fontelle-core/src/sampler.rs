@@ -623,6 +623,7 @@ mod tests {
         });
         Patch {
             layers: vec![Layer {
+                group: 0,
                 source: Source::Sample { file: asset },
                 key_range: (0, 127),
                 vel_range: (0, 127),
@@ -985,6 +986,7 @@ mod tests {
         });
         Patch {
             layers: vec![Layer {
+                group: 0,
                 source: Source::Sample { file: asset },
                 key_range: (0, 127),
                 vel_range: (0, 127),
@@ -1378,6 +1380,7 @@ mod tests {
             layers: keys
                 .iter()
                 .map(|key| Layer {
+                    group: 0,
                     source: Source::Sample { file: asset },
                     // One key wide, which is what makes it a kit.
                     key_range: (*key, *key),

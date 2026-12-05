@@ -70,6 +70,7 @@ fn click_patch(library: &mut SampleLibrary, name: &str) -> Patch {
     };
     Patch {
         layers: vec![Layer {
+            group: 0,
             source: Source::Sample { file: asset },
             key_range: (0, 127),
             vel_range: (0, 127),

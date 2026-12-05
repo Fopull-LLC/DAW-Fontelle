@@ -73,6 +73,7 @@ fn patch_of(library: &mut SampleLibrary, layers: &[(&str, (u8, u8))]) -> Patch {
                     },
                 );
                 Layer {
+                    group: 0,
                     source: Source::Sample { file: asset },
                     key_range: *key_range,
                     vel_range: (0, 127),

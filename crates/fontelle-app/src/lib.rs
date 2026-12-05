@@ -32,6 +32,7 @@ mod session;
 pub mod settings;
 pub mod singer_panel;
 pub mod slices;
+mod suite;
 pub mod supporter_pack;
 pub mod themes;
 pub mod tour;

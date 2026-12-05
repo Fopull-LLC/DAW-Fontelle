@@ -23,7 +23,9 @@
 use fontelle_model::{Arena, Note};
 use fontelle_types::{ClipId, NoteId, PPQN, PointId, Sample, Tick};
 
-use crate::canvas::{ArrangeEdit, InstrumentView, RollEdit};
+use std::path::PathBuf;
+
+use crate::canvas::{ArrangeEdit, InstrumentParam, InstrumentView, RollEdit};
 
 /// Where the start menu's update check has got to.
 ///
@@ -132,6 +134,109 @@ impl SingerInstrument {
             has_editor: false,
         }
     }
+}
+
+/// A SoundFont channel shown as the stack of layers it is (board report
+/// #64, `docs/soundfont-suite.md` §6): what the instrument window draws in
+/// place of a wall of knobs when the selected channel plays soundfonts.
+///
+/// Built from the patch every time it is asked for, so it is always the
+/// document; an instrument nobody has touched shows as one layer — its
+/// zones — without anything being written until the first edit.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SoundfontSuiteView {
+    /// Top to bottom, the order they are drawn in.
+    pub layers: Vec<SuiteLayerView>,
+    /// Another layer would fit (`fontelle_core::MAX_LAYER_GROUPS`).
+    pub can_add: bool,
+}
+
+/// One layer: a font's preset, its own level, place, tune, start and
+/// envelope, and the zones it brought.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SuiteLayerView {
+    /// Stable across moves: what [`SuiteEdit`] names.
+    pub id: u32,
+    /// "Font — Preset".
+    pub name: String,
+    pub muted: bool,
+    pub soloed: bool,
+    /// Volume, Pan, Tune, Start, Attack, Decay, Sustain, Release — each
+    /// addressed `patch/group[<id>]/…`, dragged, typed and automated the
+    /// way every instrument knob is.
+    pub knobs: Vec<InstrumentParam>,
+    /// Every zone's loudness envelope, start-aligned and averaged: the
+    /// layer's picture, `SUITE_OVERVIEW_POINTS` long, 0..=1.
+    pub overview: Vec<f32>,
+    /// How long the picture is, in milliseconds.
+    pub span_ms: f32,
+    /// The layer's start knob's position (its normalised value).
+    pub start: f32,
+    /// Its start, in milliseconds, for the line over the picture.
+    pub start_ms: f32,
+    /// The latest a start may be: the Start knob's whole travel, which is
+    /// squared on it (`value² × start_max_ms`) — what a drag across the
+    /// picture turns a time back into.
+    pub start_max_ms: f32,
+    pub zones: Vec<SuiteZoneView>,
+}
+
+/// One zone of a layer, as the sample page lists it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SuiteZoneView {
+    /// The zone's place in the patch's layers: what its knobs address.
+    pub layer: usize,
+    /// The sample's name in the font.
+    pub name: String,
+    pub keys: (u8, u8),
+    pub vels: (u8, u8),
+    /// The whole recording's peaks, `SUITE_ZONE_POINTS` long, 0..=1.
+    pub peaks: Vec<f32>,
+    /// Where it starts, as a share of the recording.
+    pub start: f32,
+    /// Its loop, as shares of the recording, when it loops.
+    pub looped: Option<(f32, f32)>,
+    /// Start, Tune, Gain, Loop start, Loop end.
+    pub knobs: Vec<InstrumentParam>,
+}
+
+/// How many points a layer's averaged picture has.
+pub const SUITE_OVERVIEW_POINTS: usize = 256;
+/// How many points a zone's waveform has.
+pub const SUITE_ZONE_POINTS: usize = 192;
+
+/// A change to a soundfont channel's stack of layers, each one undo.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SuiteEdit {
+    /// A layer from `preset` of `file`, under the others.
+    AddLayer {
+        file: PathBuf,
+        preset: usize,
+    },
+    /// The layer's zones swapped for `preset` of `file`; its level, place,
+    /// tune and start are kept.
+    ReplaceLayer {
+        id: u32,
+        file: PathBuf,
+        preset: usize,
+    },
+    RemoveLayer {
+        id: u32,
+    },
+    /// To place `to` in the stack.
+    MoveLayer {
+        id: u32,
+        to: usize,
+    },
+}
+
+/// A preset the add/replace picker offers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuitePresetRow {
+    /// "Font — Preset".
+    pub label: String,
+    pub file: PathBuf,
+    pub preset: usize,
 }
 
 /// The top of a vocal track's instrument panel: who sings it, and what
@@ -4187,6 +4292,30 @@ pub trait StudioHost: DocumentHost {
     /// its instrument panel (the knobs are [`instrument`](Self::instrument)'s).
     fn singer_panel(&self) -> Option<SingerPanelView> {
         None
+    }
+
+    /// The selected channel as a stack of soundfont layers (#64), when it
+    /// plays soundfonts.
+    fn soundfont_suite(&self) -> Option<SoundfontSuiteView> {
+        None
+    }
+
+    /// One change to that stack, one undo.
+    fn suite_edit(&mut self, _edit: SuiteEdit) -> Result<(), String> {
+        Err("this channel has no layers".to_string())
+    }
+
+    /// What the add/replace picker lists for `query`: the instrument's own
+    /// fonts' presets when it is empty, the whole bank's that match when
+    /// not (read in the background — ask again after a pump).
+    fn suite_preset_rows(&mut self, _query: &str) -> Vec<SuitePresetRow> {
+        Vec::new()
+    }
+
+    /// The collection is still being read for a search, so a picker showing
+    /// what it has found so far should ask again.
+    fn suite_searching(&self) -> bool {
+        false
     }
 
     /// Opens a singer's terms through a translation site in the browser —

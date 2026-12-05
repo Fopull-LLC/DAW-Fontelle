@@ -572,6 +572,14 @@ struct LayerPlayback {
     /// the first sample of the first block fires it, which is the same moment
     /// either way and needs no rate plumbed through the note path.
     drum_pending: bool,
+    /// Which of `patch.groups` this zone sounds in, counting from one, or
+    /// nought for none (#64): its layer's envelope shapes it, and its
+    /// layer's gain, pan and tune add to its own.
+    group: u8,
+    /// How far into the recording its layer starts it, still to be added
+    /// to `position`: in milliseconds, because only the first block knows
+    /// the recording's rate.
+    start_ms: f32,
 }
 
 impl Default for LayerPlayback {
@@ -585,6 +593,8 @@ impl Default for LayerPlayback {
             synth: fontelle_dsp::SynthState::new(),
             window_gain: 1.0,
             drum_pending: false,
+            group: 0,
+            start_ms: 0.0,
         }
     }
 }
@@ -1056,6 +1066,12 @@ pub struct Voice {
     /// The note's own bend, −1..1 of `VoiceConfig::mpe_bend_semitones`.
     note_bend: f32,
     amp_env: fontelle_dsp::EnvelopeGenerator,
+    /// One amp envelope per soundfont layer (#64), by place in
+    /// `patch.groups`. Fixed, like everything a voice holds (INVARIANT 1).
+    group_envs: [fontelle_dsp::EnvelopeGenerator; crate::patch::MAX_LAYER_GROUPS],
+    /// Which of them this note started: a layer with no zone on the key
+    /// has no envelope to wait for.
+    group_live: [bool; crate::patch::MAX_LAYER_GROUPS],
     /// `patch.envelopes[1..]`, as modulation sources. Per voice, because two
     /// notes are at different points in their envelopes.
     mod_envs: [fontelle_dsp::EnvelopeGenerator; MAX_MOD_ENVELOPES],
@@ -1155,6 +1171,8 @@ impl Voice {
             note_pressure: None,
             note_bend: 0.0,
             amp_env: fontelle_dsp::EnvelopeGenerator::new(),
+            group_envs: [fontelle_dsp::EnvelopeGenerator::new(); crate::patch::MAX_LAYER_GROUPS],
+            group_live: [false; crate::patch::MAX_LAYER_GROUPS],
             mod_envs: [fontelle_dsp::EnvelopeGenerator::new(); MAX_MOD_ENVELOPES],
             lfos: [crate::lfo::LfoState::new(); MAX_LFOS],
             random: 0.0,
@@ -1195,7 +1213,14 @@ impl Voice {
     /// rendered peak: that would need a meter per voice, and the envelope
     /// is what a player hears as "still sounding".
     pub fn loudness(&self) -> f32 {
-        self.amp_env.level() * self.velocity_gain
+        let groups = self
+            .group_envs
+            .iter()
+            .zip(self.group_live)
+            .filter(|(_, live)| *live)
+            .map(|(env, _)| env.level())
+            .fold(0.0f32, f32::max);
+        self.amp_env.level().max(groups) * self.velocity_gain
     }
 
     pub fn key(&self) -> u8 {
@@ -1408,6 +1433,10 @@ impl Voice {
         // this note, and a slot left over from the last one is a zone that
         // keeps sounding after the note that wanted it has gone.
         self.layers = [LayerPlayback::default(); MAX_LAYERS];
+        self.group_live = [false; crate::patch::MAX_LAYER_GROUPS];
+        // A layer muted is not started; while any is soloed, only the
+        // soloed ones are (#64). A zone in no layer plays regardless.
+        let any_solo = patch.groups.iter().any(|g| g.soloed);
         let mut slot = 0;
         for (index, layer) in patch.layers.iter().enumerate() {
             if slot >= MAX_LAYERS {
@@ -1420,6 +1449,22 @@ impl Voice {
             let in_vel_range = velocity >= layer.vel_range.0 && velocity <= layer.vel_range.1;
             if !(in_key_range && in_vel_range) {
                 continue;
+            }
+            let place = if patch.groups.is_empty() {
+                None
+            } else {
+                patch
+                    .groups
+                    .iter()
+                    .take(crate::patch::MAX_LAYER_GROUPS)
+                    .position(|g| g.id == layer.group)
+            };
+            if let Some(at) = place {
+                let group = &patch.groups[at];
+                if group.muted || (any_solo && !group.soloed) {
+                    continue;
+                }
+                self.group_live[at] = true;
             }
             // A patch with more zones than a `u16` can name is not a patch,
             // it is a corrupt file; the zones past that are dropped rather
@@ -1478,8 +1523,16 @@ impl Voice {
                 // rather than adding to what is still ringing, because
                 // `DrumSynth::trigger` rewrites every field.
                 drum_pending: matches!(layer.source, crate::patch::Source::Drum(_)),
+                group: place.map_or(0, |at| at as u8 + 1),
+                start_ms: place.map_or(0.0, |at| patch.groups[at].start_ms.max(0.0)),
             };
             slot += 1;
+        }
+        for (env, live) in self.group_envs.iter_mut().zip(self.group_live) {
+            *env = fontelle_dsp::EnvelopeGenerator::new();
+            if live {
+                env.note_on();
+            }
         }
     }
 
@@ -1527,6 +1580,8 @@ impl Voice {
         self.velocity_norm = 0.0;
         self.key_norm = 0.0;
         self.amp_env = fontelle_dsp::EnvelopeGenerator::new();
+        self.group_envs = [fontelle_dsp::EnvelopeGenerator::new(); crate::patch::MAX_LAYER_GROUPS];
+        self.group_live = [false; crate::patch::MAX_LAYER_GROUPS];
         self.mod_envs = [fontelle_dsp::EnvelopeGenerator::new(); MAX_MOD_ENVELOPES];
         self.lfos = [crate::lfo::LfoState::new(); MAX_LFOS];
         self.random = 0.0;
@@ -1595,6 +1650,11 @@ impl Voice {
         // the envelope it found.
         if !was_held {
             self.amp_env.note_on();
+            for (env, live) in self.group_envs.iter_mut().zip(self.group_live) {
+                if live {
+                    env.note_on();
+                }
+            }
             for env in &mut self.mod_envs {
                 env.note_on();
             }
@@ -1696,6 +1756,9 @@ impl Voice {
     pub fn release(&mut self) {
         self.held = false;
         self.amp_env.note_off();
+        for env in &mut self.group_envs {
+            env.note_off();
+        }
         // A modulation envelope releases with the note too: a filter envelope
         // that stayed open through the release would keep the tail brighter
         // than the note that produced it.
@@ -1822,6 +1885,32 @@ impl Voice {
             release_s: amp_env_config.release_s * self.note_release_scale,
             ..amp_env_config
         };
+        // Each soundfont layer's own envelope (#64), with the note's
+        // release on it the same way.
+        let grouped = !patch.groups.is_empty();
+        let mut group_configs = [amp_env_config; crate::patch::MAX_LAYER_GROUPS];
+        for (config, group) in group_configs.iter_mut().zip(&patch.groups) {
+            *config = fontelle_dsp::EnvelopeConfig {
+                release_s: group.envelope.release_s * self.note_release_scale,
+                ..group.envelope
+            };
+        }
+        // A layer's start, into each zone it starts: the recording's rate is
+        // only known here, so the note-on left it owed.
+        for slot in self.layers.iter_mut() {
+            if !slot.active || slot.start_ms <= 0.0 {
+                continue;
+            }
+            if let Some(layer) = patch.layers.get(usize::from(slot.layer))
+                && let crate::patch::Source::Sample { file } = layer.source
+                && let Some(buffer) = store.get(file)
+            {
+                let skip = f64::from(slot.start_ms) / 1000.0 * f64::from(buffer.sample_rate);
+                let last = (layer.playback.end_offset - 1.0).max(0.0);
+                slot.position = (slot.position + skip).min(last);
+            }
+            slot.start_ms = 0.0;
+        }
 
         // Modulation runs at **step rate** (`docs/flopsynth-next.md` §4.2):
         // the block is walked in `MOD_STEP`-sample steps, and at the top of
@@ -2273,6 +2362,15 @@ impl Voice {
             let mut step_peak = 0.0f32;
             for frame in at..at + n {
                 let env = self.amp_env.advance(&amp_env_config, sample_rate);
+                let mut group_levels = [0.0f32; crate::patch::MAX_LAYER_GROUPS];
+                if grouped {
+                    for (index, level) in group_levels.iter_mut().enumerate() {
+                        if self.group_live[index] {
+                            *level =
+                                self.group_envs[index].advance(&group_configs[index], sample_rate);
+                        }
+                    }
+                }
                 self.amp_live += amp_ramp;
 
                 // Four buses, summed before the filters: to F1, to F2, to
@@ -2404,6 +2502,17 @@ impl Voice {
                     }
                     sample_l *= live.gain;
                     sample_r *= live.gain;
+                    // In a stack, each zone takes its own layer's envelope
+                    // here, before the filters; the patch's is then not
+                    // applied again after them.
+                    if grouped {
+                        let shaped = match slot.group {
+                            0 => env,
+                            at => group_levels[usize::from(at) - 1],
+                        };
+                        sample_l *= shaped;
+                        sample_r *= shaped;
+                    }
 
                     let placed = (sample_l * live.pan.0, sample_r * live.pan.1);
                     let bus = match prep.route {
@@ -2466,7 +2575,11 @@ impl Voice {
                     mixed.1 += into_f2.1;
                 }
 
-                let gain = env * self.amp_live;
+                let gain = if grouped {
+                    self.amp_live
+                } else {
+                    env * self.amp_live
+                };
                 left[frame] += mixed.0 * gain;
                 if let Some(right) = right.as_deref_mut() {
                     right[frame] += mixed.1 * gain;
@@ -2485,7 +2598,17 @@ impl Voice {
         self.advance_glide(frames, sample_rate);
 
         let any_layer_active = self.layers.iter().any(|s| s.active);
-        if !self.amp_env.is_active() || !any_layer_active {
+        // In a stack the voice lasts as long as the longest envelope it
+        // started — the patch's, only while a zone in no layer sounds.
+        let ringing = if grouped {
+            (0..crate::patch::MAX_LAYER_GROUPS)
+                .any(|i| self.group_live[i] && self.group_envs[i].is_active())
+                || (self.amp_env.is_active()
+                    && self.layers.iter().any(|s| s.active && s.group == 0))
+        } else {
+            self.amp_env.is_active()
+        };
+        if !ringing || !any_layer_active {
             self.active = false;
         }
     }
@@ -2552,7 +2675,14 @@ impl Voice {
             //
             // Resolved per block like the rest of this, so a route that
             // brings a layer up brings it back on the next block.
-            if layer.gain_db + mods.gain_db <= crate::SILENT_DB
+            let group_gain = match slot.group {
+                0 => 0.0,
+                at => patch
+                    .groups
+                    .get(usize::from(at) - 1)
+                    .map_or(0.0, |g| g.gain_db),
+            };
+            if layer.gain_db + group_gain + mods.gain_db <= crate::SILENT_DB
                 && !is_modulator[index.min(MAX_LAYERS - 1)]
             {
                 continue;
@@ -2575,6 +2705,14 @@ impl Voice {
                 pan: layer.pan,
                 ..LayerBase::default()
             };
+            // Its layer's settings on top of its own (#64).
+            if slot.group > 0
+                && let Some(group) = patch.groups.get(usize::from(slot.group) - 1)
+            {
+                base.semitones += group.tune_cents / 100.0;
+                base.gain_db += group.gain_db;
+                base.pan += group.pan;
+            }
 
             let mut route = fontelle_dsp::FilterRoute::Serial;
             let source = match (&layer.source, buffer) {
@@ -2967,6 +3105,7 @@ mod tests {
         });
         Patch {
             layers: vec![Layer {
+                group: 0,
                 source: Source::Sample { file: asset },
                 key_range: (0, 127),
                 vel_range: (0, 127),
@@ -3154,6 +3293,7 @@ mod tests {
         });
         let patch = Patch {
             layers: vec![Layer {
+                group: 0,
                 source: Source::Sample { file: asset },
                 key_range: (0, 127),
                 vel_range: (0, 127),
@@ -3284,6 +3424,7 @@ mod tests {
         });
         Patch {
             layers: vec![Layer {
+                group: 0,
                 source: Source::Sample { file: asset },
                 key_range: (0, 127),
                 vel_range: (0, 127),
