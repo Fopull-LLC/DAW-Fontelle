@@ -355,6 +355,22 @@ fn mpe_track<'a>(name: &'a [u8], notes: &[&PlacedNote]) -> Vec<TrackEvent<'a>> {
 }
 
 /// The conductor track: a time signature at the top, then every tempo change.
+/// A key as a MIDI key signature: the sharps (negative: flats) of its root's
+/// major or minor key. MIDI knows only those two, so any other scale goes as
+/// the one its third says — a minor third (and no major one) is minor —
+/// which keeps the root and the flavour a reader shows.
+fn key_signature(key: &fontelle_types::KeyScale) -> TrackEventKind<'static> {
+    let minor = fontelle_types::scale(&key.scale)
+        .is_some_and(|scale| scale.steps.contains(&3) && !scale.steps.contains(&4));
+    // The relative major carries the sharps and flats.
+    let major_root = if minor { key.root + 3 } else { key.root } % 12;
+    // Round the circle of fifths: C is none, G one sharp, F one flat; past
+    // six sharps reads as flats (D♭ rather than C♯).
+    let fifths = (i16::from(major_root) * 7).rem_euclid(12) as i8;
+    let sharps = if fifths > 6 { fifths - 12 } else { fifths };
+    TrackEventKind::Meta(MetaMessage::KeySignature(sharps, minor))
+}
+
 fn tempo_track(project: &Project) -> Vec<TrackEvent<'static>> {
     let mut events: Vec<(Tick, TrackEventKind)> = Vec::new();
 
@@ -382,6 +398,17 @@ fn tempo_track(project: &Project) -> Vec<TrackEvent<'static>> {
             meter.tick_of_bar(change.bar),
             written(change.top, change.bottom),
         ));
+    }
+
+    // The song's key at the top and every key change at its bar (#59). A
+    // change to "no key" writes nothing: MIDI has no word for it.
+    if let Some(key) = &project.key {
+        events.push((0, key_signature(key)));
+    }
+    for change in &project.key_changes {
+        if let Some(key) = &change.key {
+            events.push((meter.tick_of_bar(change.bar), key_signature(key)));
+        }
     }
 
     for segment in project.tempo_map.segments() {

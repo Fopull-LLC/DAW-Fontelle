@@ -326,8 +326,25 @@ fn registering_writes_the_entry_and_the_icon_once_and_leaves_them_alone_after() 
         first
     );
 
-    // A binary somewhere else — a new build, a new install — rewrites it.
+    // **A second copy never takes the launcher over.** Ty, 2026-12-05: his
+    // menu's Fontelle had been rewritten to a development build by that
+    // build's first run, and every launch after it was that build, not his
+    // install. While the binary the entry names is there, another one —
+    // an extracted archive, a build from source — leaves it alone.
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"the installed one").unwrap();
     let other = home.join("elsewhere").join("fontelle");
+    assert!(!register_desktop_entry(&data, &other, icon).unwrap());
+    assert!(
+        !std::fs::read_to_string(&entry)
+            .unwrap()
+            .contains("elsewhere"),
+        "a second copy took the launcher over"
+    );
+
+    // Once the binary it names is gone — moved, uninstalled — the copy that
+    // runs next is the one there is, and takes it.
+    std::fs::remove_file(&exe).unwrap();
     assert!(register_desktop_entry(&data, &other, icon).unwrap());
     assert!(
         std::fs::read_to_string(&entry)

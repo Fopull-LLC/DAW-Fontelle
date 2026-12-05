@@ -617,6 +617,9 @@ pub struct RollChrome<'a> {
     /// The song's key as the roll uses it — `None` with no key, and on a
     /// kit, whose rows are drums. See `canvas::row_shade`.
     pub scale: Option<crate::canvas::RollScale>,
+    /// Where the key changes inside the clip, in its own ticks: each
+    /// stretch's rows are shaded by its own key (#59). Empty for one key.
+    pub scale_spans: &'a [(Tick, Option<crate::canvas::RollScale>)],
     /// The song's key as the chips say it, and the root the root chip shows
     /// (the one a scale will be built on when none is chosen yet).
     pub key: Option<&'a fontelle_types::KeyScale>,
@@ -6866,7 +6869,9 @@ pub fn draw_piano_roll(
     let ticks = visible_ticks(v, grid);
 
     // Row shading: the accidentals sit a shade back, which is what makes an
-    // octave countable without a line for every one of them.
+    // octave countable without a line for every one of them. A clip across
+    // a key change is shaded a column per key (#59).
+    let columns = crate::canvas::roll_scale_columns(v, grid, chrome.scale, chrome.scale_spans);
     for key in keys.clone() {
         // Snapped to whole pixels, and the same rectangle the keyboard and the
         // notes are drawn in — see `canvas::key_row`. Measuring the three in
@@ -6879,20 +6884,23 @@ pub fn draw_piano_roll(
         // and a kit's dead rows fall on naturals and accidentals alike); then
         // the song's key, which replaces the black-key stripes while it is on;
         // then the stripes, in the piano view only.
-        let ink = match crate::canvas::row_shade(
-            key_u8,
-            chrome.key_map.plays(key_u8),
-            chrome.key_style,
-            chrome.scale,
-        ) {
-            crate::canvas::RowShade::Dead => Some(p.row_dead),
-            crate::canvas::RowShade::OutOfScale => Some(p.row_out_of_scale),
-            crate::canvas::RowShade::Root => Some(p.row_scale_root),
-            crate::canvas::RowShade::Accidental => Some(p.row_accidental),
-            crate::canvas::RowShade::Plain => None,
-        };
-        if let Some(ink) = ink {
-            fill_rect(scene, row.intersection(&grid), ink);
+        for &(left, right, scale) in &columns {
+            let ink = match crate::canvas::row_shade(
+                key_u8,
+                chrome.key_map.plays(key_u8),
+                chrome.key_style,
+                scale,
+            ) {
+                crate::canvas::RowShade::Dead => Some(p.row_dead),
+                crate::canvas::RowShade::OutOfScale => Some(p.row_out_of_scale),
+                crate::canvas::RowShade::Root => Some(p.row_scale_root),
+                crate::canvas::RowShade::Accidental => Some(p.row_accidental),
+                crate::canvas::RowShade::Plain => None,
+            };
+            if let Some(ink) = ink {
+                let column = Rect::new(left, row.y, right - left, row.height);
+                fill_rect(scene, column.intersection(&grid), ink);
+            }
         }
         // A stronger line under every C.
         if key % 12 == 0 {

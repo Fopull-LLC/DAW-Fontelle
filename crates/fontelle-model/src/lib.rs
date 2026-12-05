@@ -52,7 +52,7 @@ pub use commands::{
     SetNoteLengths, SetNoteMuted, SetNotePath, SetNoteProperty, SetNotePropertyEach, SetNoteSlide,
     SetNoteVelocity, SetNumber, SetPluginParam, SetPluginState, SetPointCurve, SetPresetRef,
     SetSendLevel, SetSendPreFader, SetTrackInput, SetTrackOutput, SliceNotes, SplitClip,
-    SwitchChannelAb, TrimClipStart,
+    SwitchChannelAb, TrimClipStart, clip_knobs_at,
 };
 pub use lane::Lane;
 pub use lane_routing::{

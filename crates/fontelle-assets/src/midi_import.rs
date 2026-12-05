@@ -239,6 +239,9 @@ struct Scan {
     /// Every time signature, at the file tick it takes effect: the top, and
     /// the bottom as the power of two the file writes it as.
     signatures: Vec<(u64, u8, u8)>,
+    /// Every key signature, at the file tick it takes effect: sharps
+    /// (negative: flats), and whether it is minor.
+    keys: Vec<(u64, i8, bool)>,
     /// Notes, per MIDI channel — only for the channels `accept` let through,
     /// and only when the caller asked for them at all.
     per_channel: HashMap<u8, Arena<NoteId, Note>>,
@@ -376,6 +379,39 @@ fn set_meter(project: &mut Project, scan: &Scan) {
     }
 }
 
+/// The file's key signatures as the song's key and its key changes (#59),
+/// placed as [`set_meter`] places signatures: on the nearest bar line, the
+/// one at the top as the song's own key, the last of two on one bar. A
+/// signature is a root and major or minor, so it comes in as that root's
+/// Major or Natural minor. Read after the meter, so the bars are the file's.
+fn set_keys(project: &mut Project, scan: &Scan) {
+    let mut keys = scan.keys.clone();
+    keys.sort_by_key(|(at, _, _)| *at);
+    for (at, sharps, minor) in keys {
+        if !(-7..=7).contains(&sharps) {
+            continue;
+        }
+        let major_root = (i16::from(sharps) * 7).rem_euclid(12) as u8;
+        let key = if minor {
+            fontelle_types::KeyScale::new((major_root + 9) % 12, "natural-minor")
+        } else {
+            fontelle_types::KeyScale::new(major_root, "major")
+        };
+        let tick = to_project_ticks(at, scan.ticks_per_quarter);
+        let meter = project.meter();
+        let bar = meter.bar_at(meter.nearest_bar(tick)).0;
+        if bar == 0 {
+            project.key = Some(key);
+            continue;
+        }
+        project.key_changes.retain(|c| c.bar != bar);
+        project
+            .key_changes
+            .push(fontelle_types::KeyChange::new(bar, Some(key)));
+        project.key_changes.sort_by_key(|c| c.bar);
+    }
+}
+
 fn to_project_ticks(midi_tick: u64, ticks_per_quarter: u32) -> Tick {
     let tpq = ticks_per_quarter.max(1) as u64;
     ((midi_tick * PPQN as u64 + tpq / 2) / tpq) as Tick
@@ -396,6 +432,7 @@ fn scan(
         ticks_per_quarter,
         tempo_events: Vec::new(),
         signatures: Vec::new(),
+        keys: Vec::new(),
         per_channel: HashMap::new(),
         counts: HashMap::new(),
         programs: HashMap::new(),
@@ -430,6 +467,9 @@ fn scan(
                 }
                 TrackEventKind::Meta(MetaMessage::TimeSignature(top, power, _, _)) => {
                     scan.signatures.push((absolute, top, power));
+                }
+                TrackEventKind::Meta(MetaMessage::KeySignature(sharps, minor)) => {
+                    scan.keys.push((absolute, sharps, minor));
                 }
                 // First of each wins: a track that renames itself part-way
                 // through is describing a section, not a second instrument.
@@ -627,6 +667,7 @@ pub fn read_midi(
     project.tempo_map = TempoMap::from_segments(segments, 48_000.0);
     let tempo_changes = project.tempo_map.segments().len();
     set_meter(&mut project, &scan);
+    set_keys(&mut project, &scan);
 
     let mut midi_channels: Vec<u8> = scan.per_channel.keys().copied().collect();
     midi_channels.sort_unstable();

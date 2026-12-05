@@ -275,6 +275,7 @@ fn shoot(
                 live_keys: 0,
                 recording: &[],
                 scale: None,
+                scale_spans: &[],
                 key: None,
                 key_root: 0,
                 chords: Default::default(),

@@ -82,6 +82,78 @@ pub fn scale_fit(notes: &Arena<NoteId, Note>, only: &[NoteId], mask: u16) -> Vec
         .collect()
 }
 
+/// [`scale_fit`] and [`scale_fit_paths`] for a clip whose key changes inside
+/// it (#59): each note fitted to the key where it starts — `base` before the
+/// first of `spans` (clip ticks, ascending), each span's from its tick on. A
+/// note in a stretch with no key is left alone.
+#[allow(clippy::type_complexity)]
+pub fn scale_fit_spans(
+    notes: &Arena<NoteId, Note>,
+    only: &[NoteId],
+    base: Option<RollScale>,
+    spans: &[(fontelle_types::Tick, Option<RollScale>)],
+) -> (
+    Vec<(NoteId, u8)>,
+    Vec<(NoteId, Vec<fontelle_model::PathPoint>)>,
+) {
+    let key_at = |tick: fontelle_types::Tick| {
+        spans
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= tick)
+            .map_or(base, |(_, scale)| *scale)
+    };
+    let mut fitted = Vec::new();
+    let mut paths = Vec::new();
+    // Grouped by mask so each note goes through the one-key fit it would get
+    // in a clip of that key alone.
+    let mut by_mask: Vec<(u16, Vec<NoteId>)> = Vec::new();
+    for (id, note) in notes.iter() {
+        if !only.is_empty() && !only.contains(&id) {
+            continue;
+        }
+        let Some(scale) = key_at(note.start) else {
+            continue;
+        };
+        match by_mask.iter_mut().find(|(mask, _)| *mask == scale.mask) {
+            Some((_, ids)) => ids.push(id),
+            None => by_mask.push((scale.mask, vec![id])),
+        }
+    }
+    for (mask, ids) in by_mask {
+        fitted.extend(scale_fit(notes, &ids, mask));
+        paths.extend(scale_fit_paths(notes, &ids, mask));
+    }
+    (fitted, paths)
+}
+
+/// The roll's grid in columns, each shaded by its own key: `base` until the
+/// first of `spans` (clip ticks, ascending), then each span's. Only the
+/// columns in view, as `(left, right, key)` in screen points.
+pub fn roll_scale_columns(
+    view: &super::RollView,
+    grid: crate::layout::Rect,
+    base: Option<RollScale>,
+    spans: &[(fontelle_types::Tick, Option<RollScale>)],
+) -> Vec<(f32, f32, Option<RollScale>)> {
+    let mut columns: Vec<(f32, f32, Option<RollScale>)> = vec![(grid.x, grid.right(), base)];
+    for (tick, scale) in spans {
+        let x = super::tick_to_x(view, grid, *tick);
+        if x >= grid.right() {
+            break;
+        }
+        let last = columns.last_mut().expect("one column at least");
+        if x <= grid.x {
+            // Scrolled past: the view starts in this key.
+            last.2 = *scale;
+            continue;
+        }
+        last.1 = x;
+        columns.push((x, grid.right(), *scale));
+    }
+    columns
+}
+
 /// The sliding notes whose paths land outside the scale, and the path each
 /// fits to — measured from the key [`scale_fit`] gives the note, so the two
 /// together put every point it reaches in the scale.

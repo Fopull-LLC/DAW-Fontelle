@@ -999,3 +999,157 @@ fn a_song_with_a_stack_is_format_4_and_one_without_is_not() {
     assert_eq!(project.format_needed(), 4);
     assert_eq!(fontelle_model::PROJECT_FORMAT_VERSION, 4);
 }
+
+// ------------------------------------------- cutting a take under a lane ---
+//
+// Ty, on a clip's own lanes (#54): *"if there's an automation on an audio
+// clip, like the volume for example, then partway through you split it into
+// two clips, the second clip should no longer be affected by the automation
+// since it's no longer part of that original clip … it should just set its
+// value to the value that the volume (in this example) would be at that split
+// point, so it's no longer affected by the automation but gets you close to
+// how it was before the split."*
+
+/// A lane from `0` to `1` across the whole take, aimed at `target`.
+fn a_ramp_over_the_take(project: &mut Project, target: fontelle_types::ParamTarget) {
+    let lane = project.lanes.keys().next().expect("the import's row");
+    let mut points = fontelle_model::Arena::default();
+    for (tick, value) in [(0, 0.0), (TAKE_LENGTH, 1.0)] {
+        points.insert(fontelle_model::AutomationPoint {
+            tick,
+            value,
+            curve: fontelle_model::CurveShape::Linear,
+            tension: 0.0,
+        });
+    }
+    fontelle_model::AddClip::new(fontelle_model::Clip {
+        name: None,
+        lane,
+        start: 0,
+        length: TAKE_LENGTH,
+        source: ClipSource::Automation(fontelle_model::AutomationData {
+            target: target.address(),
+            points,
+        }),
+        prefab_link: None,
+        color: None,
+        muted: false,
+        loop_length: None,
+    })
+    .apply(project)
+    .expect("the lane goes in");
+}
+
+/// The two halves of a cut take, front first.
+fn the_halves(project: &Project) -> (fontelle_types::ClipId, fontelle_types::ClipId) {
+    let mut takes: Vec<_> = project
+        .clips
+        .iter()
+        .filter(|(_, c)| matches!(c.source, ClipSource::Audio(_)))
+        .map(|(id, c)| (id, c.start))
+        .collect();
+    takes.sort_by_key(|(_, start)| *start);
+    assert_eq!(takes.len(), 2, "a cut makes two takes");
+    (takes[0].0, takes[1].0)
+}
+
+#[test]
+fn the_half_a_cut_makes_takes_the_lanes_value_at_the_cut_as_its_own() {
+    use fontelle_types::{ClipFilterParam, ParamTarget};
+    let mut project = Project::new("audio");
+    let mut import = AddAudioClip::new("Take.wav", a_clip("Take.wav"), 0, TAKE_LENGTH);
+    import.apply(&mut project).expect("applies");
+    let id = import.clip().expect("a clip");
+    let mut data = data_of(&project, id);
+    let block = data.add_filter().expect("room for a filter");
+    fontelle_model::SetAudioClip::new(id, data.clone())
+        .apply(&mut project)
+        .expect("the filter goes in");
+    a_ramp_over_the_take(&mut project, ParamTarget::ClipGain(id));
+    a_ramp_over_the_take(&mut project, ParamTarget::ClipPan(id));
+    let cutoff = ParamTarget::ClipFilter {
+        clip: id,
+        block,
+        param: ClipFilterParam::Cutoff,
+    };
+    a_ramp_over_the_take(&mut project, cutoff.clone());
+
+    // A quarter of the way in, every ramp is at 0.25.
+    SplitClip::new(id, TAKE_LENGTH / 4)
+        .apply(&mut project)
+        .expect("cuts");
+    let (left, right) = the_halves(&project);
+    assert_eq!(left, id, "the front half keeps the clip and its lanes");
+
+    let tail = data_of(&project, right);
+    let span = fontelle_types::MAX_CLIP_GAIN_DB - fontelle_types::MIN_CLIP_GAIN_DB;
+    let gain = fontelle_types::MIN_CLIP_GAIN_DB + 0.25 * span;
+    assert!(
+        (tail.gain_db - gain).abs() < 0.01,
+        "the back half's gain is {} dB, the lane was at {gain} dB",
+        tail.gain_db
+    );
+    assert!(
+        (tail.pan - -0.5).abs() < 1e-3,
+        "the back half's pan is {}, the lane was at -0.5",
+        tail.pan
+    );
+    let mut expected = data.filter_block(block).unwrap().filter;
+    ClipFilterParam::Cutoff.set(&mut expected, 0.25);
+    let got = tail
+        .filter_block(block)
+        .expect("the block came across")
+        .filter
+        .cutoff_hz;
+    assert!(
+        (got - expected.cutoff_hz).abs() < 0.5,
+        "the back half's cutoff is {got} Hz, the lane was at {} Hz",
+        expected.cutoff_hz
+    );
+
+    // The front half is untouched: its knobs stand where they were, and the
+    // lanes go on driving it.
+    let head = data_of(&project, left);
+    assert_eq!(head.gain_db, data.gain_db);
+    assert_eq!(head.pan, data.pan);
+    // And nothing aims at the back half: it is a clip of its own now.
+    let gain_of_right = ParamTarget::ClipGain(right).address();
+    let right_prefix = gain_of_right.as_str().trim_end_matches("gain");
+    for target in fontelle_model::automated_targets(&project) {
+        assert!(
+            !target.as_str().starts_with(right_prefix),
+            "a lane follows the cut-off half: {}",
+            target.as_str()
+        );
+    }
+}
+
+#[test]
+fn a_cut_with_no_lane_leaves_the_back_half_its_knobs_and_undo_restores_the_one_take() {
+    use fontelle_types::ParamTarget;
+    let mut project = Project::new("audio");
+    let mut import = AddAudioClip::new("Take.wav", a_clip("Take.wav"), 0, TAKE_LENGTH);
+    import.apply(&mut project).expect("applies");
+    let id = import.clip().expect("a clip");
+    let mut data = data_of(&project, id);
+    data.gain_db = -6.0;
+    data.pan = 0.3;
+    fontelle_model::SetAudioClip::new(id, data.clone())
+        .apply(&mut project)
+        .expect("knobs set");
+    // A lane on a *different* clip's gain changes nothing here.
+    let mut other = AddAudioClip::new("Other.wav", a_clip("Other.wav"), 0, TAKE_LENGTH);
+    other.apply(&mut project).expect("applies");
+    a_ramp_over_the_take(&mut project, ParamTarget::ClipGain(other.clip().unwrap()));
+
+    let mut cut = SplitClip::new(id, TAKE_LENGTH / 2);
+    cut.apply(&mut project).expect("cuts");
+    let right = cut.created().expect("a back half");
+    let tail = data_of(&project, right);
+    assert_eq!(tail.gain_db, -6.0);
+    assert_eq!(tail.pan, 0.3);
+
+    cut.invert().apply(&mut project).expect("uncuts");
+    assert_eq!(data_of(&project, id), data);
+    assert!(project.clips.get(right).is_none());
+}

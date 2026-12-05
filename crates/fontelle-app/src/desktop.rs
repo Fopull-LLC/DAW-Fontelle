@@ -398,7 +398,12 @@ pub fn register_desktop_entry(data: &Path, exe: &Path, icon_png: &[u8]) -> Resul
         .join(format!("{APP_ID}.png"));
     let wanted = desktop_entry(exe);
     let mut wrote = false;
-    if std::fs::read_to_string(&entry).ok().as_deref() != Some(wanted.as_str()) {
+    let existing = std::fs::read_to_string(&entry).ok();
+    if existing.as_deref() != Some(wanted.as_str())
+        && !existing
+            .as_deref()
+            .is_some_and(|text| names_another_copy(text, exe))
+    {
         write_file(&entry, wanted.as_bytes())?;
         wrote = true;
     }
@@ -407,6 +412,30 @@ pub fn register_desktop_entry(data: &Path, exe: &Path, icon_png: &[u8]) -> Resul
         wrote = true;
     }
     Ok(wrote)
+}
+
+/// Whether a desktop entry's `Exec` names a Fontelle other than `exe` that
+/// is still there. **A second copy never takes the launcher over**: Ty's
+/// menu entry was rewritten to a development build by that build's first
+/// run, and from then on the menu opened it instead of his install. A bare
+/// program name (a package's entry, found on PATH) counts as there.
+fn names_another_copy(entry: &str, exe: &Path) -> bool {
+    let Some(exec) = entry.lines().find_map(|line| line.strip_prefix("Exec=")) else {
+        return false;
+    };
+    let program = exec
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"');
+    if program.is_empty() {
+        return false;
+    }
+    let named = Path::new(program);
+    if named == exe {
+        return false;
+    }
+    !named.is_absolute() || named.exists()
 }
 
 /// The desktop's own tools to run after the entry or the icon has been

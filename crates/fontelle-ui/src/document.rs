@@ -3226,6 +3226,17 @@ pub trait StudioHost: DocumentHost {
         None
     }
 
+    /// Audio clip `clip`'s settings with its own lanes' values at `tick` in
+    /// place of its knobs — what the clip window shows as the song plays
+    /// (#54) — or `None` when no lane holds any of them there.
+    fn automated_audio_clip(
+        &self,
+        _clip: ClipId,
+        _tick: fontelle_types::Tick,
+    ) -> Option<fontelle_types::AudioClipData> {
+        None
+    }
+
     /// Mixer strip `strip`'s level in dB and pan as automated at `tick`, each
     /// `None` when no lane holds it there.
     fn automated_mixer(
@@ -3288,6 +3299,13 @@ pub trait StudioHost: DocumentHost {
     /// what the roll dims rows against and fits notes to.
     fn song_key(&self) -> Option<fontelle_types::KeyScale> {
         None
+    }
+
+    /// The key changes that fall inside the open clip, each at its tick in
+    /// the clip — the stretches of a clip across a change, each in its own
+    /// key (#59). Empty for a clip in one key.
+    fn key_changes_in_clip(&self) -> Vec<(Tick, Option<fontelle_types::KeyScale>)> {
+        Vec::new()
     }
 
     /// The key the song is in at bar `bar` (from 0).

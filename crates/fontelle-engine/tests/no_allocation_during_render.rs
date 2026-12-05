@@ -499,3 +499,36 @@ fn draining_live_input_does_not_allocate() {
     }
     fontelle_engine::unmark_current_thread_rt();
 }
+
+/// A knob dragged on an instrument's window, or the automation chased on a
+/// seek, reaches the audio thread as a `ParamValue` through a live port —
+/// and that event owns its address as a `String`. Ty, on the beta's dev
+/// build (2026-12-05): *"when i press play the playbar stays completely
+/// still nothing plays at all"* — the drain freed one such address on the
+/// audio thread (`dealloc on the RT thread (size=36)`), the callback was
+/// silenced for the rest of the session, and every project after it was
+/// silent too. The drain must hand such events back to be freed off it.
+#[test]
+fn draining_a_parameter_event_frees_nothing_on_the_audio_thread() {
+    let (mut source, mut ports) = fontelle_engine::live_event_channel(2, 16);
+    let mut knob = ports.claim().expect("a free port");
+    for round in 0..4 {
+        // Sent off the audio thread, as the window does: the address is
+        // allocated here.
+        knob.send(TimedEvent {
+            sample: 0,
+            target: NodeId::null(),
+            payload: EventPayload::ParamValue {
+                target: fontelle_types::ParamAddress::new(format!(
+                    "channel:4294967297/patch/group[{round}]/gain"
+                )),
+                value: 0.5,
+            },
+        });
+        fontelle_engine::mark_current_thread_rt();
+        // Two blocks: the second drain is what lets go of the first's events.
+        assert_eq!(source.drain(0, false).len(), 1);
+        assert_eq!(source.drain(128, false).len(), 0);
+        fontelle_engine::unmark_current_thread_rt();
+    }
+}

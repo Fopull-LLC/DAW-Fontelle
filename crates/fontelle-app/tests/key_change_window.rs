@@ -229,3 +229,121 @@ fn adding_a_signature_change_lets_go_of_the_chosen_key_change() {
     assert_eq!(w.meter_selected(), Some(4));
     assert_eq!(w.key_selected(), None);
 }
+
+// ----------------------------------------- a clip across a key change ---
+//
+// The rest of #59: a clip that straddles a change was shaded, locked and
+// fitted by the key at its start. Each stretch of it is in its own key.
+
+fn a_note(start: i64, key: u8) -> fontelle_model::Note {
+    fontelle_model::Note {
+        start,
+        length: PPQN,
+        key,
+        velocity: 100,
+        pan: 0,
+        fine_pitch: 0,
+        release: 0,
+        mod_x: 0,
+        mod_y: 0,
+        slide: false,
+        path: Vec::new(),
+        channel: None,
+        lyric: String::new(),
+        voice: None,
+        muted: false,
+    }
+}
+
+const BAR: i64 = 4 * PPQN;
+
+/// The rig's sixteen-bar clip in C major, with D minor from bar 5 (index
+/// 4), an F♯ at its start and a B at bar 5 — each out of the other's key.
+fn a_clip_across_a_change() -> fontelle_ui::Windowless {
+    let mut project = common::a_clip_project(16);
+    fontelle_model::SetKey::new(Some(c_major()))
+        .apply(&mut project)
+        .unwrap();
+    fontelle_model::SetKeyChange::put(4, Some(d_natural_minor()))
+        .apply(&mut project)
+        .unwrap();
+    // One past the clip's end, which it does not cross.
+    fontelle_model::SetKeyChange::put(20, Some(c_major()))
+        .apply(&mut project)
+        .unwrap();
+    let clip = project.clips.keys().next().unwrap();
+    fontelle_model::AddNotes::new(clip, vec![a_note(0, 66), a_note(4 * BAR, 71)])
+        .apply(&mut project)
+        .unwrap();
+    fontelle_ui::Windowless::new(
+        Box::new(common::a_session_for(project)),
+        fontelle_ui::theme::Theme::dark_default(),
+        (1600, 1000),
+    )
+}
+
+fn keys_by_start(w: &fontelle_ui::Windowless) -> Vec<(i64, u8)> {
+    let mut keys: Vec<(i64, u8)> = w
+        .document()
+        .notes()
+        .values()
+        .map(|n| (n.start, n.key))
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn the_host_says_where_the_key_changes_inside_the_open_clip() {
+    let w = a_clip_across_a_change();
+    assert_eq!(
+        w.document().key_changes_in_clip(),
+        vec![(4 * BAR, Some(d_natural_minor()))]
+    );
+}
+
+#[test]
+fn the_roll_is_in_each_key_where_it_holds() {
+    let mut w = a_clip_across_a_change();
+    w.frame(0.0);
+    let scale = |key: &KeyScale| fontelle_ui::canvas::RollScale::of(key);
+    assert_eq!(w.roll_scale_at(0), scale(&c_major()));
+    assert_eq!(w.roll_scale_at(4 * BAR), scale(&d_natural_minor()));
+}
+
+#[test]
+fn fit_notes_fits_each_note_to_the_key_where_it_is() {
+    let mut w = a_clip_across_a_change();
+    w.frame(0.0);
+    open_scale_menu(&mut w);
+    choose(&mut w, "Fit notes to");
+    let minor = fontelle_ui::canvas::RollScale::of(&d_natural_minor()).unwrap();
+    assert_eq!(
+        keys_by_start(&w),
+        vec![
+            (0, 65),
+            (4 * BAR, fontelle_types::fit_to_scale(71, minor.mask))
+        ]
+    );
+}
+
+#[test]
+fn choosing_the_clips_key_fits_only_the_notes_before_the_change() {
+    let mut w = a_clip_across_a_change();
+    w.frame(0.0);
+    open_scale_menu(&mut w);
+    choose(&mut w, "Natural minor");
+    let c_minor = fontelle_ui::canvas::RollScale::of(&KeyScale::new(0, "natural-minor")).unwrap();
+    assert_eq!(
+        keys_by_start(&w),
+        vec![
+            (0, fontelle_types::fit_to_scale(66, c_minor.mask)),
+            (4 * BAR, 71)
+        ],
+        "the B after the change is in D minor's stretch, not C minor's"
+    );
+}
+
+fn d_natural_minor() -> KeyScale {
+    KeyScale::new(2, "natural-minor")
+}

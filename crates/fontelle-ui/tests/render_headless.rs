@@ -850,6 +850,40 @@ fn shoot_roll_everything(
     slice: Option<((f32, f32), (f32, f32))>,
     song_key: Option<&fontelle_types::KeyScale>,
 ) -> Option<RollShot> {
+    shoot_roll_spanned(
+        notes,
+        selection,
+        ghosts,
+        lane_menu,
+        key_map,
+        snap,
+        live_keys,
+        tools_open,
+        clip_length,
+        takes,
+        slice,
+        song_key,
+        &[],
+    )
+}
+
+/// [`shoot_roll_everything`] with key changes inside the clip.
+#[allow(clippy::too_many_arguments)]
+fn shoot_roll_spanned(
+    notes: &Arena<NoteId, Note>,
+    selection: &[NoteId],
+    ghosts: &[fontelle_ui::document::GhostNote],
+    lane_menu: Option<fontelle_ui::canvas::LaneMenu>,
+    key_map: &fontelle_ui::document::KeyMap,
+    snap: SnapDivision,
+    live_keys: u128,
+    tools_open: bool,
+    clip_length: Option<Tick>,
+    takes: &[fontelle_ui::document::NotePreview],
+    slice: Option<((f32, f32), (f32, f32))>,
+    song_key: Option<&fontelle_types::KeyScale>,
+    scale_spans: &[(Tick, Option<fontelle_ui::canvas::RollScale>)],
+) -> Option<RollShot> {
     let theme = Theme::dark_default();
     let shared = headless()?;
     let layout = window_layout(RW as f32, RH as f32, &theme.metrics, 0.0);
@@ -999,6 +1033,7 @@ fn shoot_roll_everything(
                 live_keys,
                 recording: takes,
                 scale: song_key.and_then(fontelle_ui::canvas::RollScale::of),
+                scale_spans,
                 key: song_key,
                 key_root: song_key.map_or(0, |key| key.root),
                 chords: chords.clone(),
@@ -2047,6 +2082,54 @@ fn a_key_dims_the_rows_outside_it_and_marks_its_root() {
     assert!(near(shot.at(x, row(64)), p.panel), "E is in, and plain");
     // C# is a black key and out: out wins, it is not striped as a black key.
     assert!(!near(shot.at(x, row(61)), p.row_accidental));
+}
+
+/// A clip across a key change (#59): each stretch of the grid is shaded by
+/// the key that holds there — A minor, then from the second beat D major.
+#[test]
+fn a_clip_across_a_key_change_is_shaded_by_each_key_in_turn() {
+    let key = fontelle_types::KeyScale::new(9, "natural-minor");
+    let d_major = fontelle_ui::canvas::RollScale::of(&fontelle_types::KeyScale::new(2, "major"));
+    let Some(shot) = shoot_roll_spanned(
+        &Arena::default(),
+        &[],
+        &[],
+        None,
+        &fontelle_ui::document::KeyMap::unknown(),
+        SnapDivision::Step,
+        0,
+        false,
+        None,
+        &[],
+        None,
+        Some(&key),
+        &[(PPQN, d_major)],
+    ) else {
+        return;
+    };
+    dump_sized(&shot.pixels, "roll-scale-change", RW, RH);
+    let before = tick_to_x(&shot.view, shot.layout.grid, PPQN / 2) as u32 + 5;
+    let after = tick_to_x(&shot.view, shot.layout.grid, PPQN + PPQN / 2) as u32 + 5;
+    let row = |key: u8| {
+        (fontelle_ui::canvas::key_to_y(&shot.view, shot.layout.grid, key)
+            + shot.view.key_height / 2.0) as u32
+    };
+    let p = &shot.theme.palette;
+    // F♯ is out of A minor and in D major; F the other way round.
+    assert!(
+        near(shot.at(before, row(66)), p.row_out_of_scale),
+        "F# out before"
+    );
+    assert!(near(shot.at(after, row(66)), p.panel), "F# in after");
+    assert!(near(shot.at(before, row(65)), p.panel), "F in before");
+    assert!(
+        near(shot.at(after, row(65)), p.row_out_of_scale),
+        "F out after"
+    );
+    assert!(
+        near(shot.at(after, row(62)), p.row_scale_root),
+        "D is the root after"
+    );
 }
 
 #[test]

@@ -919,3 +919,69 @@ fn a_midi_file_leaves_a_songs_signatures_alone_and_says_so() {
     assert!(said.contains("7/8"), "{said}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------------------------ a file's keys ---
+
+/// A one-part 4/4 `.mid` in E minor, changing to B♭ major a bar in, with
+/// one note.
+fn build_midi_in_keys() -> Vec<u8> {
+    let mut out = b"MThd".to_vec();
+    out.extend_from_slice(&6u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&96u16.to_be_bytes());
+    let mut track = Vec::new();
+    varint(0, &mut track);
+    track.extend_from_slice(&[0xff, 0x59, 0x02, 0x01, 0x01]);
+    varint(0, &mut track);
+    track.extend_from_slice(&[0x90, 64, 100]);
+    varint(48, &mut track);
+    track.extend_from_slice(&[0x80, 64, 64]);
+    varint(4 * 96 - 48, &mut track);
+    track.extend_from_slice(&[0xff, 0x59, 0x02, 0xfe, 0x00]);
+    varint(0, &mut track);
+    track.extend_from_slice(&[0xff, 0x2f, 0x00]);
+    out.extend_from_slice(b"MTrk");
+    out.extend_from_slice(&(track.len() as u32).to_be_bytes());
+    out.extend_from_slice(&track);
+    out
+}
+
+/// Ty, on #59: *"when loading midi with key changes it needs to place the
+/// appropriate key change flags in the right places."* Into an empty song,
+/// as its signatures and tempo do.
+#[test]
+fn a_midi_file_brings_its_keys_into_an_empty_song() {
+    use fontelle_types::{KeyChange, KeyScale};
+    let dir = scratch("midi-keys-empty");
+    std::fs::write(dir.join("Keys.mid"), build_midi_in_keys()).unwrap();
+    let mut session = common::a_session_for(fontelle_model::Project::new("empty"));
+    use_folder(&mut session, FolderKind::Midi, &dir);
+    session.open_import(row_named(&session, "Keys")).unwrap();
+    assert_eq!(
+        session.project().key,
+        Some(KeyScale::new(4, "natural-minor"))
+    );
+    assert_eq!(
+        session.project().key_changes,
+        vec![KeyChange::new(1, Some(KeyScale::new(10, "major")))]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Into a song under way, the song keeps its key, and the file's is said.
+#[test]
+fn a_midi_file_leaves_a_songs_key_alone_and_says_so() {
+    let dir = scratch("midi-keys-busy");
+    std::fs::write(dir.join("Keys.mid"), build_midi_in_keys()).unwrap();
+    let mut session = a_session(&dir);
+    let key = session.project().key.clone();
+    use_folder(&mut session, FolderKind::Midi, &dir);
+    session.open_import(row_named(&session, "Keys")).unwrap();
+    let said = session.take_message().unwrap_or_default();
+    assert_eq!(session.project().key, key);
+    assert!(session.project().key_changes.is_empty());
+    let label = fontelle_types::KeyScale::new(4, "natural-minor").label();
+    assert!(said.contains(&label), "{said} should name {label}");
+    std::fs::remove_dir_all(&dir).ok();
+}

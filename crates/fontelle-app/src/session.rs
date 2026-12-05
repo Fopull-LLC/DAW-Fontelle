@@ -10192,13 +10192,15 @@ impl Session {
     /// on an empty project it is the only tempo there is, so it is taken.
     ///
     /// The file's signatures, `meter`, are the same: taken into an empty song,
-    /// said and left alone in one under way.
+    /// said and left alone in one under way. So are its keys (#59): the song's
+    /// key and a flag at every change.
     fn bring_in(
         &mut self,
         what: &str,
         parts: Vec<ImportPart>,
         bpm: Option<f64>,
         meter: Option<fontelle_types::Meter>,
+        keys: Option<FileKeys>,
     ) -> Result<String, String> {
         if parts.is_empty() {
             return Err(format!("there is nothing in {what} to import"));
@@ -10235,6 +10237,18 @@ impl Session {
             }
             self.let_go();
         }
+        if let (Some((key, changes)), true) = (&keys, empty)
+            && (key.is_some() || !changes.is_empty())
+        {
+            self.run(Box::new(fontelle_model::SetKey::new(key.clone())));
+            for change in changes {
+                self.run(Box::new(fontelle_model::SetKeyChange::put(
+                    change.bar,
+                    change.key.clone(),
+                )));
+            }
+            self.let_go();
+        }
         self.rebuild_graph();
         self.republish();
 
@@ -10254,6 +10268,14 @@ impl Session {
                 meter.song().label()
             ));
         }
+        if let (Some((Some(key), _)), false) = (&keys, empty)
+            && Some(key) != self.project.key.as_ref()
+        {
+            tempo_note.push_str(&format!(
+                " \u{2014} the file is in {}, this song keeps its own key",
+                key.label()
+            ));
+        }
         Ok(match names.len() {
             1 => format!("Imported \u{201c}{}\u{201d}{tempo_note}", names[0]),
             n => format!("Imported {n} parts from {what}{tempo_note}"),
@@ -10264,7 +10286,7 @@ impl Session {
     fn midi_parts(
         path: &Path,
         which: MidiChannels,
-    ) -> Result<(Vec<ImportPart>, f64, fontelle_types::Meter), String> {
+    ) -> Result<(Vec<ImportPart>, f64, fontelle_types::Meter, FileKeys), String> {
         let import = import_midi(path, which).map_err(|e| e.to_string())?;
         let mut parts = Vec::new();
         for (index, channel) in import.channels.iter().enumerate() {
@@ -10293,7 +10315,11 @@ impl Session {
                 color: IMPORT_COLOURS[index % IMPORT_COLOURS.len()],
             });
         }
-        Ok((parts, import.bpm, import.project.meter()))
+        let keys = (
+            import.project.key.clone(),
+            import.project.key_changes.clone(),
+        );
+        Ok((parts, import.bpm, import.project.meter(), keys))
     }
 
     /// Imports a `.mid` file, or asks which part of it to import.
@@ -10304,8 +10330,8 @@ impl Session {
     ) -> Result<String, String> {
         let name = file_label(path);
         if let Some(which) = which {
-            let (parts, bpm, meter) = Self::midi_parts(path, which)?;
-            return self.bring_in(&name, parts, Some(bpm), Some(meter));
+            let (parts, bpm, meter, keys) = Self::midi_parts(path, which)?;
+            return self.bring_in(&name, parts, Some(bpm), Some(meter), Some(keys));
         }
         let survey = survey_midi(path).map_err(|e| e.to_string())?;
         if survey.parts.is_empty() {
@@ -10315,8 +10341,8 @@ impl Session {
         // click somebody has to make to get what they already asked for.
         if !survey.is_multi_part() {
             let only = survey.parts[0].channel;
-            let (parts, bpm, meter) = Self::midi_parts(path, MidiChannels::Only(only))?;
-            return self.bring_in(&name, parts, Some(bpm), Some(meter));
+            let (parts, bpm, meter, keys) = Self::midi_parts(path, MidiChannels::Only(only))?;
+            return self.bring_in(&name, parts, Some(bpm), Some(meter), Some(keys));
         }
         // More than one: the window asks. What it asks *with* is
         // `pending_import`, which it reads back through `import_prompt`.
@@ -15489,6 +15515,18 @@ impl StudioHost for Session {
         Session::automated_param(self, address, tick)
     }
 
+    fn automated_audio_clip(
+        &self,
+        clip: ClipId,
+        tick: Tick,
+    ) -> Option<fontelle_types::AudioClipData> {
+        let ClipSource::Audio(data) = &self.project.clips.get(clip)?.source else {
+            return None;
+        };
+        let mut data = data.clone();
+        fontelle_model::clip_knobs_at(&self.project, clip, tick, &mut data).then_some(data)
+    }
+
     fn automated_mixer(&self, strip: usize, tick: Tick) -> (Option<f32>, Option<f32>) {
         use fontelle_types::ParamTarget;
         let Some(id) = self.mixer_track_ids().get(strip).copied() else {
@@ -15798,6 +15836,24 @@ impl StudioHost for Session {
 
     fn key_at_bar(&self, bar: u32) -> Option<fontelle_types::KeyScale> {
         self.project.key_at_bar(bar)
+    }
+
+    fn key_changes_in_clip(&self) -> Vec<(Tick, Option<fontelle_types::KeyScale>)> {
+        let Some(clip) = self.project.clips.get(self.clip) else {
+            return Vec::new();
+        };
+        let meter = self.project.meter();
+        self.project
+            .key_changes
+            .iter()
+            .map(|change| {
+                (
+                    meter.tick_of_bar(change.bar) - clip.start,
+                    change.key.clone(),
+                )
+            })
+            .filter(|(at, _)| *at > 0 && *at < clip.length)
+            .collect()
     }
 
     fn key_changes(&self) -> Vec<fontelle_types::KeyChange> {
@@ -20564,3 +20620,9 @@ fn end_card_lines(why: &str) -> Vec<String> {
         None => vec![why.to_string()],
     }
 }
+
+/// A MIDI file's keys as a song's: its key at the top and its key changes.
+type FileKeys = (
+    Option<fontelle_types::KeyScale>,
+    Vec<fontelle_types::KeyChange>,
+);

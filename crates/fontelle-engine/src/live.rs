@@ -36,16 +36,23 @@ pub const LIVE_PORT_CAPACITY: usize = 256;
 /// the producer halves for whatever is generating events.
 pub fn live_event_channel(ports: usize, capacity: usize) -> (LiveEventSource, LiveEventPorts) {
     let mut consumers = Vec::with_capacity(ports);
+    let mut returns = Vec::with_capacity(ports);
     let mut producers = Vec::with_capacity(ports);
     for _ in 0..ports {
         let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+        // The way back, as deep as the way in: a block can never hand back
+        // more than one drain took from the port.
+        let (back, returned) = rtrb::RingBuffer::new(capacity);
         consumers.push(consumer);
-        producers.push(Some(producer));
+        returns.push(back);
+        producers.push(Some((producer, returned)));
     }
     (
         LiveEventSource {
             consumers,
+            returns,
             scratch: Vec::with_capacity(ports * capacity),
+            origins: Vec::with_capacity(ports * capacity),
             capture: None,
         },
         LiveEventPorts { producers },
@@ -110,9 +117,17 @@ impl CaptureReader {
 /// The audio thread's half. Owned by the callback, drained once per block.
 pub struct LiveEventSource {
     consumers: Vec<rtrb::Consumer<TimedEvent>>,
+    /// Each port's way back, for an event that owns memory — a
+    /// `ParamValue`'s address. Dropping one here would free it on the audio
+    /// thread (INVARIANT 1): Ty's beta went silent for a whole session when a
+    /// knob's address was freed in [`drain`](Self::drain). The port frees
+    /// what comes back on its own thread.
+    returns: Vec<rtrb::Producer<TimedEvent>>,
     /// Preallocated to hold every port's full capacity, so a drain can never
     /// need to grow it (INVARIANT 1).
     scratch: Vec<TimedEvent>,
+    /// Which port each of `scratch`'s events came from, so it can go back.
+    origins: Vec<usize>,
     /// Armed while a recording is in progress. Every live event that reaches
     /// the graph is mirrored into it, which is the whole of "record what I
     /// play": the take is a copy of the stream that made the sound, not a
@@ -137,13 +152,14 @@ impl LiveEventSource {
     /// of the stream that made the sound, so what is written down and what was
     /// heard cannot drift apart.
     pub fn drain(&mut self, sample: Sample, recording: bool) -> &[TimedEvent] {
-        self.scratch.clear();
-        for consumer in self.consumers.iter_mut() {
+        self.let_go();
+        for (port, consumer) in self.consumers.iter_mut().enumerate() {
             while self.scratch.len() < self.scratch.capacity() {
                 match consumer.pop() {
                     Ok(mut event) => {
                         event.sample = sample;
                         self.scratch.push(event);
+                        self.origins.push(port);
                     }
                     Err(_) => break,
                 }
@@ -167,6 +183,22 @@ impl LiveEventSource {
         &self.scratch
     }
 
+    /// RT: empties the last block's events without freeing anything here.
+    /// An event that owns memory goes back to its port; one with nowhere to
+    /// go (the port's way back full, which a port that never sends again
+    /// could cause) is leaked rather than freed — a few bytes, against a
+    /// silenced stream.
+    fn let_go(&mut self) {
+        for (event, port) in self.scratch.drain(..).zip(self.origins.drain(..)) {
+            if !owns_memory(&event) {
+                continue;
+            }
+            if let Err(rtrb::PushError::Full(event)) = self.returns[port].push(event) {
+                std::mem::forget(event);
+            }
+        }
+    }
+
     /// Starts mirroring live events into `writer`.
     pub fn arm_capture(&mut self, writer: CaptureWriter) {
         self.capture = Some(writer);
@@ -178,14 +210,22 @@ impl LiveEventSource {
     }
 }
 
+/// Whether dropping `event` would free memory: only a `ParamValue` owns any
+/// (its address).
+fn owns_memory(event: &TimedEvent) -> bool {
+    matches!(
+        event.payload,
+        fontelle_types::EventPayload::ParamValue { .. }
+    )
+}
+
 /// Duplicates an event without allocating, or gives up.
 ///
 /// `EventPayload::ParamValue` carries an owned `ParamAddress`, and cloning a
 /// `String` on the audio thread is an allocation — INVARIANT 1, and the guard
-/// would say so. Nothing live produces one today: CC routing beyond sustain is
-/// not built, by design, because the nodes it would address expose no
-/// parameters yet. When it is, the address wants to be a `Copy` handle rather
-/// than a string, which §8.2's stable-id table gives it anyway.
+/// would say so. An instrument's knobs and the automation chase do send them
+/// live, so they are left out of a take; the address wants to be a `Copy`
+/// handle rather than a string, which §8.2's stable-id table gives it.
 fn rt_safe_copy(event: &TimedEvent) -> Option<TimedEvent> {
     let payload = match &event.payload {
         fontelle_types::EventPayload::NoteOn {
@@ -253,7 +293,7 @@ fn rt_safe_copy(event: &TimedEvent) -> Option<TimedEvent> {
 
 /// The non-RT half: a pool of unclaimed producers, one per port.
 pub struct LiveEventPorts {
-    producers: Vec<Option<rtrb::Producer<TimedEvent>>>,
+    producers: Vec<Option<(rtrb::Producer<TimedEvent>, rtrb::Consumer<TimedEvent>)>>,
 }
 
 impl LiveEventPorts {
@@ -262,7 +302,7 @@ impl LiveEventPorts {
         self.producers
             .iter_mut()
             .find_map(|slot| slot.take())
-            .map(|producer| LivePort { producer })
+            .map(|(producer, returned)| LivePort { producer, returned })
     }
 
     /// How many ports are still free.
@@ -275,6 +315,8 @@ impl LiveEventPorts {
 /// thread the device's callback runs on.
 pub struct LivePort {
     producer: rtrb::Producer<TimedEvent>,
+    /// What the audio thread handed back to be freed here.
+    returned: rtrb::Consumer<TimedEvent>,
 }
 
 impl EventSink for LivePort {
@@ -283,6 +325,8 @@ impl EventSink for LivePort {
     /// down. Dropping the event is the only option that does not block a
     /// device callback, and a caller that cares can count the refusals.
     fn send(&mut self, event: TimedEvent) -> bool {
+        // Freed on this thread, which may allocate and free as it likes.
+        while self.returned.pop().is_ok() {}
         self.producer.push(event).is_ok()
     }
 }
@@ -459,9 +503,8 @@ mod tests {
     #[test]
     fn a_parameter_event_is_left_out_rather_than_allocating_on_the_audio_thread() {
         // `ParamValue` carries an owned address, and cloning a `String` on the
-        // audio thread is an allocation the guard would reject. Nothing live
-        // produces one today; this pins the reason so the next person to route
-        // a CC finds it.
+        // audio thread is an allocation the guard would reject. Knobs and the
+        // automation chase send them live; this pins why a take leaves them out.
         let (mut source, mut ports) = live_event_channel(1, 8);
         let (writer, mut reader) = live_capture_channel(16);
         source.arm_capture(writer);

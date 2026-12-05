@@ -2033,6 +2033,10 @@ pub struct PianoRoll {
     /// (a kit's rows are drums, not pitches). A note drawn, painted or
     /// dragged up and down lands on a row in it unless Alt is held.
     pub scale: Option<super::RollScale>,
+    /// Where the key changes inside the clip, in its own ticks, ascending:
+    /// from each tick on that key holds, and `scale` before the first (#59,
+    /// a clip across a key change). Empty for a clip in one key.
+    pub scale_spans: Vec<(Tick, Option<super::RollScale>)>,
     /// Whether notes keep to `scale` (`RollControl::Lock`, K). Off, they go
     /// where they are put, as with Alt held — the rows stay shaded.
     pub scale_lock: bool,
@@ -2105,6 +2109,7 @@ impl PianoRoll {
             draw_drag: DrawDrag::default(),
             ghosts: crate::document::GhostFilter::Off,
             scale: None,
+            scale_spans: Vec::new(),
             scale_lock: true,
             smart_chords: false,
             chord_suggest: Default::default(),
@@ -2146,8 +2151,19 @@ impl PianoRoll {
         self.scale_lock && !self.modifiers.alt
     }
 
-    fn scaled_key(&self, key: u8) -> u8 {
-        match self.scale {
+    /// The key at `tick` in the clip: the last change at or before it, else
+    /// `scale`.
+    pub fn scale_at(&self, tick: Tick) -> Option<super::RollScale> {
+        self.scale_spans
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= tick)
+            .map_or(self.scale, |(_, scale)| *scale)
+    }
+
+    /// `key` fitted to the key at `tick`, while notes keep to it.
+    fn scaled_key(&self, key: u8, tick: Tick) -> u8 {
+        match self.scale_at(tick) {
             Some(scale) if self.keeps_to_scale() => fontelle_types::fit_to_scale(key, scale.mask),
             _ => key,
         }
@@ -2531,13 +2547,13 @@ impl PianoRoll {
         let at = (self.meter.snap(self.pointer.0, self.live_snap()) - start).max(earliest);
         fontelle_model::PathPoint {
             at,
-            offset: self.offset_of(self.pointer.1, key),
+            offset: self.offset_of(self.pointer.1, key, start),
         }
     }
 
     /// How far the row `row` is from `key`, fitted to the scale.
-    fn offset_of(&self, row: u8, key: u8) -> i8 {
-        (i16::from(self.scaled_key(row)) - i16::from(key)).clamp(-128, 127) as i8
+    fn offset_of(&self, row: u8, key: u8, start: Tick) -> i8 {
+        (i16::from(self.scaled_key(row, start)) - i16::from(key)).clamp(-128, 127) as i8
     }
 
     /// One step of [`Gesture::Pathing`]: the shape `fixed` and `live` make,
@@ -2687,7 +2703,7 @@ impl PianoRoll {
                 }
                 let snap = self.live_snap();
                 let start = self.meter.snap(tick, snap);
-                let key = self.scaled_key(key);
+                let key = self.scaled_key(key, start);
                 let note = self.drawn_note(start, key, self.template_length());
                 // Where the pointer *pressed*, not where the note landed: a
                 // move is a delta from the press, and measuring it from the
@@ -2784,7 +2800,7 @@ impl PianoRoll {
                 let latest = base.path.get(index + 1).map_or(Tick::MAX, |p| p.at);
                 let snapped = self.meter.snap(tick, self.live_snap()) - base.start;
                 let at = snapped.clamp(earliest, latest);
-                let offset = self.offset_of(key, base.key);
+                let offset = self.offset_of(key, base.key, base.start);
                 let mut path = base.path.clone();
                 path[index] = fontelle_model::PathPoint { at, offset };
                 // A point on the note's end is the end: dragging it on
@@ -2841,7 +2857,7 @@ impl PianoRoll {
                 // On the press's row unless Shift is held **now** — live, so
                 // a stroke can step off the row for a fill and come back.
                 let key = if self.modifiers.shift {
-                    self.scaled_key(key)
+                    self.scaled_key(key, start)
                 } else {
                     row
                 };
@@ -2876,8 +2892,9 @@ impl PianoRoll {
                 // off the grid should land on it, which is what dragging a
                 // sloppily-placed note onto the beat is for.
                 let mut wanted_tick = self.snapped_delta(tick, anchor, limits);
-                let mut wanted_key = (i16::from(self.scaled_key(key)) - i16::from(self.origin.1))
-                    .clamp(limits.min_key, limits.max_key);
+                let mut wanted_key = (i16::from(self.scaled_key(key, tick))
+                    - i16::from(self.origin.1))
+                .clamp(limits.min_key, limits.max_key);
 
                 // §16.5: Shift constrains to whichever axis the drag is mostly
                 // along, measured in pixels so it is the axis it *looks* like.
@@ -3325,22 +3342,23 @@ impl PianoRoll {
         // the scale — a semitone for one, a tone for another — the way a drag
         // lands on the scale's rows. An octave is an octave in any scale, and
         // Alt frees the pitch here as it does everywhere.
-        if let Some(scale) = self.scale.filter(|_| self.keeps_to_scale())
-            && tick_delta == 0
-            && key_delta.abs() == 1
-        {
+        let keyed = self.scale.is_some() || self.scale_spans.iter().any(|(_, s)| s.is_some());
+        if keyed && self.keeps_to_scale() && tick_delta == 0 && key_delta.abs() == 1 {
             let (ids, keys): (Vec<NoteId>, Vec<u8>) = self
                 .selection
                 .iter()
                 .filter_map(|id| {
                     let note = notes.get(*id)?;
+                    // Each note by the key where it is: a clip across a key
+                    // change has two (#59); a stretch with none steps by one.
+                    let scale = self.scale_at(note.start);
                     let mut key = i16::from(note.key);
                     loop {
                         key += key_delta;
                         if !(0..=127).contains(&key) {
                             return None;
                         }
-                        if scale.contains(key as u8) {
+                        if scale.is_none_or(|scale| scale.contains(key as u8)) {
                             return Some((*id, key as u8));
                         }
                     }

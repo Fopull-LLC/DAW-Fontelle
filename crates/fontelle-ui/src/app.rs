@@ -2728,6 +2728,17 @@ struct OpenAudioClip {
     data: fontelle_types::AudioClipData,
     /// The file's own rate, so a fade reads in milliseconds.
     sample_rate: u32,
+    /// `data` with its lanes' values at the playhead in place of its knobs,
+    /// while any lane holds one (#54). Drawn, never written: edits start
+    /// from `data`, so showing a lane can't save its value as the knob's.
+    shown: Option<fontelle_types::AudioClipData>,
+}
+
+impl OpenAudioClip {
+    /// What the window draws.
+    fn shown(&self) -> &fontelle_types::AudioClipData {
+        self.shown.as_ref().unwrap_or(&self.data)
+    }
 }
 
 /// An editor window's size and least size, in points before the interface
@@ -4032,6 +4043,12 @@ impl WindowApp {
                     key_style: self.key_style,
                     // A candidate scale previewed shades the rows in its place.
                     scale: scale_preview.or(self.roll.scale),
+                    // A previewed scale is the whole clip's, so no columns.
+                    scale_spans: if scale_preview.is_some() {
+                        &[]
+                    } else {
+                        &self.roll.scale_spans
+                    },
                     key: self.song_key.as_ref(),
                     key_root: self.key_root,
                     clip_length: doc.clip_length(),
@@ -8047,6 +8064,7 @@ impl WindowApp {
             name,
             data,
             sample_rate,
+            shown: None,
         });
         self.open_editor(EditorKind::AudioClip);
     }
@@ -8321,7 +8339,7 @@ impl WindowApp {
                 let Some(preview) = preview else { return };
                 EditorWindowChrome::AudioClip(crate::render::AudioEditorChrome {
                     layout: self.audio_layout.clone(),
-                    clip: &open.data,
+                    clip: open.shown(),
                     preview,
                     sample_rate: open.sample_rate,
                     route_label: &self.audio_route,
@@ -8984,6 +9002,16 @@ impl WindowApp {
             .as_ref()
             .and_then(crate::canvas::RollScale::of)
             .filter(|_| !self.key_map.is_named());
+        // The stretches of a clip across a key change, each in its key
+        // (#59) — unless a change is chosen, whose key the roll shows whole.
+        self.roll.scale_spans = if self.key_selected.is_none() && !self.key_map.is_named() {
+            doc.key_changes_in_clip()
+                .into_iter()
+                .map(|(at, key)| (at, key.as_ref().and_then(crate::canvas::RollScale::of)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let filter = self.roll.ghosts;
         self.ghosts = doc.ghost_notes(filter);
         self.query = doc.query().to_string();
@@ -9097,6 +9125,14 @@ impl WindowApp {
         }
         if mixer {
             self.tree.invalidate(PANEL);
+        }
+        // And the open audio clip's own knobs (#54).
+        if let Some(open) = &mut self.audio_clip {
+            let shown = doc.automated_audio_clip(open.id, tick);
+            if shown != open.shown {
+                open.shown = shown;
+                self.redraw_editor(EditorKind::AudioClip);
+            }
         }
         if moved[0] {
             self.redraw_editor(EditorKind::Effect);
@@ -9890,13 +9926,13 @@ impl WindowApp {
             // Cloned out first: `want` borrows `self.labels` and `self.text`
             // mutably, and the captions are read through `self.audio_clip`.
             let route = self.audio_route.clone();
-            let captions: Vec<String> = crate::canvas::audio_rows(&open.data)
+            let captions: Vec<String> = crate::canvas::audio_rows(open.shown())
                 .iter()
                 .flat_map(|field| {
                     [
-                        crate::canvas::audio_row_caption(&open.data, *field).into_owned(),
+                        crate::canvas::audio_row_caption(open.shown(), *field).into_owned(),
                         crate::canvas::audio_row_value_at(
-                            &open.data,
+                            open.shown(),
                             *field,
                             open.sample_rate,
                             &route,
@@ -28526,17 +28562,20 @@ impl WindowApp {
             self.tree.invalidate(PANEL);
             return;
         }
+        // Only the notes in the stretch this key holds: past a key change
+        // inside the clip, notes are in that change's key (#59).
+        let later: Vec<_> = self
+            .roll
+            .scale_spans
+            .iter()
+            .map(|(at, _)| (*at, None))
+            .collect();
         let (fitted, paths) = match key.as_ref().and_then(crate::canvas::RollScale::of) {
             Some(scale) if !self.key_map.is_named() => self
                 .options
                 .document
                 .as_ref()
-                .map(|doc| {
-                    (
-                        crate::canvas::scale_fit(doc.notes(), &[], scale.mask),
-                        crate::canvas::scale_fit_paths(doc.notes(), &[], scale.mask),
-                    )
-                })
+                .map(|doc| crate::canvas::scale_fit_spans(doc.notes(), &[], Some(scale), &later))
                 .unwrap_or_default(),
             _ => (Vec::new(), Vec::new()),
         };
@@ -28549,14 +28588,16 @@ impl WindowApp {
     /// Fits the open clip's notes (the selection's, when there is one) to
     /// the key that is on.
     fn fit_notes_to_key(&mut self) {
-        let Some(scale) = self.roll.scale else {
-            return;
-        };
         let Some(doc) = &self.options.document else {
             return;
         };
-        let fitted = crate::canvas::scale_fit(doc.notes(), self.roll.selection(), scale.mask);
-        let paths = crate::canvas::scale_fit_paths(doc.notes(), self.roll.selection(), scale.mask);
+        // Each note to the key where it is (#59).
+        let (fitted, paths) = crate::canvas::scale_fit_spans(
+            doc.notes(),
+            self.roll.selection(),
+            self.roll.scale,
+            &self.roll.scale_spans,
+        );
         if fitted.is_empty() && paths.is_empty() {
             return;
         }

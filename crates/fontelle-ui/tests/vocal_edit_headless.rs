@@ -576,6 +576,7 @@ fn shoot(song: &Song, shot: Shot, name: &str) -> Option<(Vec<u8>, Theme, RollLay
                 live_keys: 0,
                 recording: &[],
                 scale: None,
+                scale_spans: &[],
                 key: None,
                 key_root: 0,
                 chords: Default::default(),

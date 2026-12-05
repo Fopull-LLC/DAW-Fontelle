@@ -7381,6 +7381,16 @@ impl Command for SplitClip {
                 head.fade_in.frames = head.fade_in.frames.min(head.source_frames());
                 tail.fade_in = fontelle_types::Fade::default();
                 tail.fade_out.frames = tail.fade_out.frames.min(tail.source_frames());
+                // **The back half leaves its lanes behind, keeping where they
+                // were.** Ty: *"the second clip should no longer be affected
+                // by the automation since it's no longer part of that original
+                // clip … it should just set its value to the value that the
+                // volume would be at that split point."* The lanes name the
+                // front half (it keeps the id), so the back half is already
+                // out of their reach; what it needs is the value they had at
+                // the blade as its own knob, so the cut is close to silent
+                // and each half can be edited without the other.
+                clip_knobs_at(doc, self.clip, self.at, tail);
             }
             (
                 ClipSource::Automation(source),
@@ -7497,6 +7507,47 @@ impl Command for SplitClip {
     fn memory_cost(&self) -> usize {
         std::mem::size_of::<Self>() + std::mem::size_of::<Clip>()
     }
+}
+
+/// Writes what clip `from`'s own lanes (gain, pan, each filter block's knobs)
+/// read at song tick `at` into `data`'s knobs, and says whether any did. A
+/// knob with no lane there keeps its value. The maps are the ones the
+/// sequencer's `clip_curve` uses, so the value set is the value heard.
+///
+/// A cut uses it to give the back half its knobs; the clip window uses it to
+/// show the knobs turning with their lanes (#54, as #61 for the others).
+pub fn clip_knobs_at(
+    doc: &Project,
+    from: ClipId,
+    at: Tick,
+    data: &mut fontelle_types::AudioClipData,
+) -> bool {
+    use fontelle_types::{ClipFilterParam, ParamTarget};
+    let read = |target: ParamTarget| crate::automation_at(doc, &target.address(), at);
+    let mut any = false;
+    if let Some(v) = read(ParamTarget::ClipGain(from)) {
+        any = true;
+        let span = fontelle_types::MAX_CLIP_GAIN_DB - fontelle_types::MIN_CLIP_GAIN_DB;
+        data.gain_db = fontelle_types::MIN_CLIP_GAIN_DB + v.clamp(0.0, 1.0) as f32 * span;
+    }
+    if let Some(v) = read(ParamTarget::ClipPan(from)) {
+        any = true;
+        data.pan = (v as f32 * 2.0 - 1.0).clamp(-1.0, 1.0);
+    }
+    for block in &mut data.filters {
+        for param in ClipFilterParam::ALL {
+            let target = ParamTarget::ClipFilter {
+                clip: from,
+                block: block.id,
+                param,
+            };
+            if let Some(v) = read(target) {
+                any = true;
+                param.set(&mut block.filter, v as f32);
+            }
+        }
+    }
+    any
 }
 
 /// The inverse half of [`SplitClip`]: the right half goes, the left one is put

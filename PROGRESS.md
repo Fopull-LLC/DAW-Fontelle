@@ -19,6 +19,67 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
+**2026-12-05 (after 0.36.0-beta.1) — #54 and #59 finished, from Ty's
+answers (not released; Ty is testing the beta first).**
+
+- **A cut leaves its lanes with the front half** (Ty: *"the second clip
+  should no longer be affected by the automation since it's no longer part
+  of that original clip … it should just set its value to the value that
+  the volume would be at that split point"*). The front half keeps the clip
+  id, so the lanes stay on it. `SplitClip` writes what each of the clip's
+  own lanes (gain, pan, every filter block's knobs) reads at the blade into
+  the back half's knobs (`fontelle_model::clip_knobs_at`). A duplicate is
+  already a clip of its own, keeping its knob values. Tests:
+  `fontelle-model/tests/audio_clips.rs`.
+- **The clip window's knobs turn with their lanes** (the rest of #54, as #61
+  did for the others). `OpenAudioClip::shown` is the clip with its lanes'
+  values at the playhead (`StudioHost::automated_audio_clip`). It is drawn
+  and never written: edits start from `data`, so watching a lane cannot save
+  its value as the knob's (`clip_automation.rs` checks both).
+- **MIDI keys** (Ty: export them, *"and … when loading midi with key
+  changes it needs to place the appropriate key change flags in the right
+  places"*). Export writes the song's key and every change on the conductor
+  track. MIDI says only major or minor, so another scale goes as the key on
+  its root that its third names; a change to *no key* writes nothing. Import
+  reads them onto the nearest bar as Major / Natural minor. Into an empty song
+  they become its key and flags; a song under way keeps its own key and the
+  message names the file's, as with signatures. Tests: `fontelle-assets`
+  `midi_export.rs`, `fontelle-app` `importing.rs`.
+- **A clip across a key change is in each key in turn.** `PianoRoll::scale_spans`
+  (from `key_changes_in_clip`) and `scale_at(tick)`: the shading is a column
+  per key (`roll_scale_columns`); the lock, a drawn or dragged note, and
+  the arrow keys keep to the key where the note is; *Fit notes* fits each
+  note to its own stretch (`scale_fit_spans`); and choosing the clip's key
+  fits only the notes before the first change. With a change chosen on the
+  ruler, the roll shows that key whole, as before. Tests: `roll_scale.rs`,
+  `key_change_window.rs`, and `render_headless`'s
+  `a_clip_across_a_key_change_is_shaded_by_each_key_in_turn`.
+- Ty's other answers: the flag keeps the note colour; #63's multi-select
+  stack copy stays; the suite's layer knobs stay addressed by id.
+- **"Nothing plays at all"** (Ty, 2026-12-05: *"when i press play the
+  playbar stays completely still … i even tried making a new project thats
+  blank and i couldnt even play hte grand piano notes"*). There were two
+  faults, and neither was the machine's audio:
+  - **The launcher.** `register_desktop_entry` rewrote
+    `com.fopull.Fontelle.desktop` to whichever binary ran, so a `:99` run of
+    `target/debug/fontelle` became Ty's menu entry. Every launch after that
+    was a debug dev build, which the version check took for the beta. Now a
+    copy writes the entry only when there is none or the binary it names is
+    gone (`desktop::names_another_copy`; `tests/desktop.rs`).
+  - **A free on the audio thread.** An instrument knob (`send_patch_param`)
+    and the automation chase send `ParamValue` events, which own their
+    address as a `String`, through the live ports. `LiveEventSource::drain`
+    cleared them on the audio thread. In a debug build the guard caught it
+    (`dealloc on the RT thread (size=36)`, also 72 on 0.35.0 that morning),
+    and the callback was silenced for the rest of the process, so even a new
+    blank project played nothing. Release builds freed the string silently.
+    Each port now has a way back: the drain returns events that own memory,
+    leaking one rather than freeing it if the way back is full, and the port
+    frees them on its next send (`no_allocation_during_render.rs`).
+  - Ty's machine: the published 0.36.0-beta.1 (checked against SHA256SUMS)
+    is installed at `~/.local/bin/fontelle`. The October binary is kept as
+    `fontelle.2026-10-12.bak`, and the menu entry points at the install again.
+
 **2026-12-04/05 — the board's #51–#64 (the filter stack and the SoundFont
 player suite among them), Stretch mode, left edges, the beta invite, the
 interface scale — released as 0.36.0-beta.1.** Ty filed #51–#62 on

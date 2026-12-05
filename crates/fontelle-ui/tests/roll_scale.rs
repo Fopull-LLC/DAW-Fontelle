@@ -544,3 +544,94 @@ fn find_my_scale_lists_the_fit_and_why() {
     });
     assert!(few[0].label.contains("many scales fit"), "{}", few[0].label);
 }
+
+// ----------------------------------------- a clip across a key change ---
+//
+// The rest of #59: a clip that straddles a key change was shaded, locked and
+// fitted by the key at its start. Each stretch of it is in its own key.
+
+fn d_major() -> RollScale {
+    RollScale::of(&KeyScale::new(2, "major")).unwrap()
+}
+
+/// C major for two beats, D major from the third.
+fn c_then_d() -> (Option<RollScale>, Vec<(Tick, Option<RollScale>)>) {
+    (Some(c_major()), vec![(PPQN * 2, Some(d_major()))])
+}
+
+#[test]
+fn the_roll_knows_which_key_each_place_in_the_clip_is_in() {
+    let mut roll = PianoRoll::new(view());
+    (roll.scale, roll.scale_spans) = c_then_d();
+    assert_eq!(roll.scale_at(0), Some(c_major()));
+    assert_eq!(roll.scale_at(PPQN * 2 - 1), Some(c_major()));
+    assert_eq!(roll.scale_at(PPQN * 2), Some(d_major()));
+    assert_eq!(roll.scale_at(PPQN * 20), Some(d_major()));
+}
+
+#[test]
+fn a_note_drawn_after_a_key_change_keeps_to_that_key() {
+    let notes: Arena<NoteId, Note> = Arena::default();
+    let drawn = |tick: Tick| {
+        let mut roll = PianoRoll::new(view());
+        (roll.scale, roll.scale_spans) = c_then_d();
+        let (x, y) = at(tick, 66);
+        roll.press(MouseButton::Left, x, y, grid(), &notes)
+            .iter()
+            .find_map(|e| match e {
+                RollEdit::Add { note } => Some(note.key),
+                _ => None,
+            })
+    };
+    // F♯ is out of C major and in D major.
+    assert_eq!(drawn(0), Some(65), "beat 1 is C major");
+    assert_eq!(drawn(PPQN * 2), Some(66), "beat 3 is D major");
+}
+
+#[test]
+fn fitting_fits_each_note_to_the_key_where_it_starts() {
+    let mut notes: Arena<NoteId, Note> = Arena::default();
+    let early = notes.insert(note(0, 66)); // F♯ in C major: out
+    let late = notes.insert(note(PPQN * 2, 66)); // F♯ in D major: in
+    let later = notes.insert(note(PPQN * 3, 65)); // F in D major: out
+    let (base, spans) = c_then_d();
+    let (mut fitted, paths) = fontelle_ui::canvas::scale_fit_spans(&notes, &[], base, &spans);
+    fitted.sort();
+    let mut want = vec![
+        (early, 65),
+        (later, fontelle_types::fit_to_scale(65, d_major().mask)),
+    ];
+    want.sort();
+    assert_eq!(fitted, want);
+    assert!(paths.is_empty());
+    let _ = late;
+    // A stretch with no key leaves its notes alone.
+    let (fitted, _) = fontelle_ui::canvas::scale_fit_spans(&notes, &[], base, &[(PPQN * 2, None)]);
+    assert_eq!(fitted, vec![(early, 65)]);
+}
+
+#[test]
+fn each_stretch_of_the_grid_is_shaded_by_its_own_key() {
+    let (base, spans) = c_then_d();
+    let columns = fontelle_ui::canvas::roll_scale_columns(&view(), grid(), base, &spans);
+    let seam = tick_to_x(&view(), grid(), PPQN * 2);
+    assert_eq!(
+        columns,
+        vec![
+            (grid().x, seam, Some(c_major())),
+            (seam, grid().right(), Some(d_major())),
+        ]
+    );
+    // With no change in the clip, one column: the whole grid in its key.
+    assert_eq!(
+        fontelle_ui::canvas::roll_scale_columns(&view(), grid(), base, &[]),
+        vec![(grid().x, grid().right(), Some(c_major()))]
+    );
+    // A change scrolled off to the left is the key the whole view is in.
+    let mut scrolled = view();
+    scrolled.scroll_tick = PPQN * 8;
+    assert_eq!(
+        fontelle_ui::canvas::roll_scale_columns(&scrolled, grid(), base, &spans),
+        vec![(grid().x, grid().right(), Some(d_major()))]
+    );
+}

@@ -290,6 +290,11 @@ impl Windowless {
     }
 
     /// The roll's ruler and grid, and its view.
+    /// The key the roll keeps a note at `tick` in the open clip to.
+    pub fn roll_scale_at(&self, tick: fontelle_types::Tick) -> Option<crate::canvas::RollScale> {
+        self.app.roll.scale_at(tick)
+    }
+
     pub fn roll_ruler_and_view(&self) -> (Rect, Rect, crate::canvas::RollView) {
         (
             self.app.roll_layout.ruler,
@@ -555,6 +560,12 @@ impl Windowless {
             .iter()
             .find(|(f, r)| *f == field && !r.is_empty())
             .map(|(_, r)| *r)
+    }
+
+    /// Where the audio clip editor shows `field`'s knob, 0 to 1.
+    pub fn audio_row_value(&self, field: crate::canvas::AudioField) -> Option<f32> {
+        let open = self.app.audio_clip.as_ref()?;
+        crate::canvas::audio_row_fraction(open.shown(), field)
     }
 
     /// A left click at `(x, y)` in the audio clip editor.

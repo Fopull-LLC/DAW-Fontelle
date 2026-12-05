@@ -448,3 +448,88 @@ fn signatures_come_back_from_a_midi_file() {
     );
     assert_eq!(read.project.meter_changes, project.meter_changes);
 }
+
+// ---------------------------------------------------------------- keys ---
+//
+// Ty, on key changes (#59): MIDI export should write them, *"and to that
+// point when loading midi with key changes it needs to place the appropriate
+// key change flags in the right places."* A MIDI key signature is a count of
+// sharps (negative: flats) and major or minor, so a song's key goes out as
+// the signature of its root, major or minor by its third.
+
+fn decode_keys(bytes: &[u8]) -> Vec<(u64, i8, bool)> {
+    let smf = Smf::parse(bytes).expect("readable MIDI");
+    let mut keys = Vec::new();
+    for track in &smf.tracks {
+        let mut absolute: u64 = 0;
+        for event in track {
+            absolute += event.delta.as_int() as u64;
+            if let TrackEventKind::Meta(MetaMessage::KeySignature(sharps, minor)) = event.kind {
+                keys.push((absolute, sharps, minor));
+            }
+        }
+    }
+    keys
+}
+
+#[test]
+fn the_songs_key_and_its_changes_are_written_where_they_fall() {
+    use fontelle_types::{KeyChange, KeyScale};
+    let mut project = Project::new("song");
+    project.tempo_map = TempoMap::new(120.0, SR);
+    // D major (two sharps), then E minor (one sharp) at bar 2, then B♭
+    // major (two flats) at bar 4.
+    project.key = Some(KeyScale::new(2, "major"));
+    project.key_changes = vec![
+        KeyChange::new(2, Some(KeyScale::new(4, "natural-minor"))),
+        KeyChange::new(4, Some(KeyScale::new(10, "major"))),
+    ];
+    let meter = project.meter();
+    assert_eq!(
+        decode_keys(&export_project_to_midi(&project)),
+        vec![
+            (0, 2, false),
+            (meter.tick_of_bar(2) as u64, 1, true),
+            (meter.tick_of_bar(4) as u64, -2, false),
+        ]
+    );
+}
+
+#[test]
+fn a_scale_midi_cannot_name_goes_as_the_major_or_minor_key_on_its_root() {
+    use fontelle_types::KeyScale;
+    let mut project = Project::new("song");
+    project.tempo_map = TempoMap::new(120.0, SR);
+    // A minor pentatonic: a minor third, so A minor (no sharps or flats).
+    project.key = Some(KeyScale::new(9, "minor-pentatonic"));
+    assert_eq!(
+        decode_keys(&export_project_to_midi(&project)),
+        vec![(0, 0, true)]
+    );
+    // G mixolydian: a major third, so G major (one sharp).
+    project.key = Some(KeyScale::new(7, "mixolydian"));
+    assert_eq!(
+        decode_keys(&export_project_to_midi(&project)),
+        vec![(0, 1, false)]
+    );
+    // A song with no key writes none.
+    project.key = None;
+    assert!(decode_keys(&export_project_to_midi(&project)).is_empty());
+}
+
+#[test]
+fn keys_come_back_from_a_midi_file_as_the_songs_key_and_its_flags() {
+    use fontelle_types::{KeyChange, KeyScale};
+    let mut project = Project::new("song");
+    project.tempo_map = TempoMap::new(120.0, SR);
+    project.key = Some(KeyScale::new(2, "major"));
+    project.key_changes = vec![
+        KeyChange::new(2, Some(KeyScale::new(4, "natural-minor"))),
+        KeyChange::new(5, Some(KeyScale::new(3, "major"))),
+    ];
+    let bytes = export_project_to_midi(&project);
+    let read = fontelle_assets::read_midi(&bytes, "song", fontelle_assets::MidiChannels::All)
+        .expect("readable");
+    assert_eq!(read.project.key, project.key);
+    assert_eq!(read.project.key_changes, project.key_changes);
+}
