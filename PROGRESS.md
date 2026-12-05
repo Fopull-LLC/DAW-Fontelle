@@ -19,6 +19,46 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
+**2026-12-05, later (not released) — Ty's five beta requests.**
+
+- **An automation point's menu** (Ty: *"copy their value, paste their value,
+  or see their current value as a decimal number, like how fl studio lets
+  you do"*). Under the shapes: a greyed *Value 0.625*, *Type value…*, *Copy
+  value*, *Paste value*, then *Delete point* (`canvas::point_menu`). The
+  clipboard is the knobs' own, so knob and point values move between each
+  other (both are 0..=1). A paste or a typed value is a `MovePoints` with no
+  time change: one undo, clamped to 0..=1; a value that isn't a number gets a
+  toast. Tests: `fontelle-app/tests/point_menu_window.rs`.
+- **The Projects tab's sort button** (Ty: *"alphabetically, date created,
+  date modified, etc."*). A square at the end of the search row opens six
+  orders (`fontelle_types::ProjectOrder`), with the one in use greyed. The
+  choice is kept as `Settings::project_order`, and the settings format is now
+  13. *Modified* reads the manifest's time as well as the folder's: a save
+  rewrites `project.json` in place, which leaves the folder's time alone.
+  *Created* is the folder's birth time, falling back to modified where the
+  filesystem has none. Tests: `projects.rs`, `projects_sort_window.rs`; the
+  `settings_from_newer_builds` fixture moved to 13 with the format.
+- **"SoundFont window looks squished when I open it."** The channel's edit
+  button selects the channel and queues its window in the same press, and
+  `create_pending_editors` ran before the pass that reads the document. So
+  the window was made at the previous channel's size (620×760 for a knob
+  grid; a SoundFont wants 980 wide) and fixed by a resize a pass later. X11
+  applies that resize, but a Wayland compositor can drop it for a window it
+  hasn't shown yet. `prepare_pending_editors` now reads the studio first. The
+  harness's `click_studio` refreshes after every press, which hid this;
+  `click_studio_unsettled` + `make_pending_editors` model the loop's real
+  order. The nested KWin can't get a GPU surface on this box any more, so
+  the fix is confirmed by test, not on Wayland itself.
+- **A preset dragged onto *+ Add layer*** becomes a layer
+  (`CarryTarget::AddLayer`). It is lit and named "As a new layer" while held
+  over the button. Only a SoundFont preset row lands there
+  (`StudioHost::preset_source`); a recording is refused.
+- **A mixer strip has a grip** (Ty: *"drag and reorder mixer tracks by a drag
+  grab point"*). Strips could already be carried by name or body
+  (`Drag::MoveStrip`), but nothing said so. Three dots at the name row's
+  left (inside the name, which must keep its width as the rename target)
+  start that same carry. The master has none. Seen working on `:99`.
+
 **2026-12-05 (after 0.36.0-beta.1) — #54 and #59 finished, from Ty's
 answers (not released; Ty is testing the beta first).**
 
