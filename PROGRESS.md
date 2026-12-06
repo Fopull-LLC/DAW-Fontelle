@@ -19,7 +19,8 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
-**2026-12-05, later (not released) — Ty's five beta requests.**
+**2026-12-05, later — Ty's five beta requests, and the two he found
+testing them (released in 0.36.0).**
 
 - **An automation point's menu** (Ty: *"copy their value, paste their value,
   or see their current value as a decimal number, like how fl studio lets
@@ -58,6 +59,30 @@ codebase that cost real time to rediscover.
   (`Drag::MoveStrip`), but nothing said so. Three dots at the name row's
   left (inside the name, which must keep its width as the rename target)
   start that same carry. The master has none. Seen working on `:99`.
+- **Every editor window, not only the SoundFont's** (Ty: *"it was literally
+  every build in window appearing squished by default and needing to be
+  resized"*). Under the pending-window order was a second cause: on Wayland
+  winit's `request_inner_size` applies the size and returns `Some(size)`
+  with **no `Resized` event** (winit 0.30.13,
+  `platform_impl/linux/wayland/window/mod.rs`). Every refit then kept the
+  old surface and layout until a hand resize sent one. Now every size
+  change goes through `App::editor_resized` (surface + panel from
+  `layout::editor_frame`). `request_editor_size` feeds a `Some` back into
+  it (used by `fit_open_editors`, Flopsynth's scale, Analyze). `draw_editor`
+  also compares the surface with `inner_size()` first
+  (`editor_frame_stale`), so a size nobody announced is caught one frame
+  late, not never. Tests: `fontelle-ui/tests/editor_frame.rs`. Confirmed by
+  reading and test only; Wayland itself can't be run here (above).
+- **The interface scale slider** (Ty: *"changing the scale of the menu as
+  you dragged it … the slider visually didn't update at all … wait till
+  after the drag end … smooth between the old and new size"*). Two faults.
+  The `InterfaceScale` branch of `set_setting_fraction` saved without
+  `touch()`, so the page never redrew its thumb. And `follow_interface_scale`
+  rezoomed on every pointer step, moving the slider under the hand. Now it
+  waits while `Drag::SettingSlider` is held, then `zoom_glide` steps the
+  zoom over `ZOOM_GLIDE_S` (0.25 s, smoothstep) in `frame_motion`, refitting
+  the studio and every editor each step. Tests: `interface_scale.rs`. Seen
+  on `:99`: thumb and label follow while held, page unscaled, then settles.
 
 **2026-12-05 (after 0.36.0-beta.1) — #54 and #59 finished, from Ty's
 answers (not released; Ty is testing the beta first).**
