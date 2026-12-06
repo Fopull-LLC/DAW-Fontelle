@@ -1063,15 +1063,17 @@ impl WindowApp {
         };
         self.analyze_state.scale = scale;
         self.analyze_fitted = false;
-        if let Some(editor) = self.editors.iter().find(|e| e.kind == EditorKind::Analyze) {
+        if let Some(index) = self
+            .editors
+            .iter()
+            .position(|e| e.kind == EditorKind::Analyze)
+        {
             let (w, h) = crate::layout::analyze_window_size(scale);
             let (min_w, min_h) = crate::layout::analyze_minimum_size(scale);
-            editor
+            self.editors[index]
                 .window
                 .set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
-            let _ = editor
-                .window
-                .request_inner_size(winit::dpi::LogicalSize::new(w, h));
+            self.request_editor_size(index, winit::dpi::LogicalSize::new(w, h).into());
         }
         self.relayout_editors();
         self.redraw_editor(EditorKind::Analyze);

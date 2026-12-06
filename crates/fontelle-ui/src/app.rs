@@ -349,6 +349,8 @@ struct StripDrag {
 }
 
 /// How far a strip has to be carried before it is a drag and not a click.
+/// How long a change of interface scale takes to glide in, in seconds.
+const ZOOM_GLIDE_S: f32 = 0.25;
 const STRIP_DRAG_SLOP: f32 = 6.0;
 
 fn reslot(slot: usize, from: usize, to: usize) -> usize {
@@ -1541,6 +1543,9 @@ pub struct WindowApp {
     /// device scale factor, so the window draws larger without anything
     /// in it knowing.
     interface_zoom: f64,
+    /// A change of interface scale on its way: from, to, and how far along,
+    /// 0..1 (`step_zoom_glide`).
+    zoom_glide: Option<(f64, f64, f32)>,
     /// A windowless test's surface, in pixels, and its display's scale — what
     /// a change of the interface scale lays the window out again from.
     windowless_surface: Option<(u32, u32, f64)>,
@@ -2829,6 +2834,7 @@ impl WindowApp {
             activation_tried: false,
             file_drag: None,
             interface_zoom: 1.0,
+            zoom_glide: None,
             windowless_surface: None,
             hovering: None,
             carry_length: None,
@@ -3791,31 +3797,63 @@ impl WindowApp {
         (x / zoom, y / zoom)
     }
 
-    /// The settings' Interface scale, followed: when it changed, every
-    /// window is laid out again at the new size of a point.
+    /// The settings' Interface scale, followed: when it changes, the windows
+    /// glide to the new size of a point (`step_zoom_glide`).
+    ///
+    /// > *"the scale change slider also was changing the scale of the menu
+    /// > as you dragged it making it behave in weird ways ... maybe like wait
+    /// > till after the drag end to update it ... and smooth between the old
+    /// > and new size for a nice transition."* (Ty, 2026-12-06)
+    ///
+    /// **Not while a settings slider is held.** The slider is on a page the
+    /// scale lays out, so scaling under the drag moved the groove away from
+    /// the pointer, which moved the value, which moved the scale. The slider
+    /// shows its value as it goes; the window follows when it is let go.
     fn follow_interface_scale(&mut self) {
+        if matches!(self.drag, Drag::SettingSlider(_)) {
+            return;
+        }
         let Some(doc) = &self.options.document else {
             return;
         };
         let zoom = f64::from(doc.interface_scale());
-        if !zoom.is_finite() || zoom <= 0.0 || (zoom - self.interface_zoom).abs() < 1e-6 {
+        let heading = self.zoom_glide.map_or(self.interface_zoom, |(_, to, _)| to);
+        if !zoom.is_finite() || zoom <= 0.0 || (zoom - heading).abs() < 1e-6 {
             return;
         }
+        self.zoom_glide = Some((self.interface_zoom, zoom, 0.0));
+        self.tree.invalidate_rect(self.layout.window);
+        self.request_redraw_if_dirty();
+    }
+
+    /// A frame of the scale's glide: eased from where it was to where it is
+    /// going over [`ZOOM_GLIDE_S`]. `true` while it is still on its way.
+    fn step_zoom_glide(&mut self, dt: f32) -> bool {
+        let Some((from, to, done)) = self.zoom_glide else {
+            return false;
+        };
+        let done = (done + dt.max(0.0) / ZOOM_GLIDE_S).min(1.0);
+        let eased = f64::from(done * done * (3.0 - 2.0 * done));
+        self.apply_interface_zoom(from + (to - from) * eased);
+        if done >= 1.0 {
+            self.zoom_glide = None;
+            false
+        } else {
+            self.zoom_glide = Some((from, to, done));
+            true
+        }
+    }
+
+    /// Every window laid out again at `zoom` points a pixel.
+    fn apply_interface_zoom(&mut self, zoom: f64) {
         self.interface_zoom = zoom;
         self.resize_from_window();
         for index in 0..self.editors.len() {
-            let editor = &self.editors[index];
-            let size = editor.window.inner_size();
-            let scale = (editor.window.scale_factor() * zoom) as f32;
-            let panel = editor_window_layout(
-                size.width as f32 / scale,
-                size.height as f32 / scale,
-                &self.options.theme.metrics,
-            );
-            self.editors[index].panel = panel;
-            self.editors[index].window.request_redraw();
+            let size = self.editors[index].window.inner_size();
+            self.editor_resized(index, (size.width, size.height), None);
         }
         self.relayout_editors();
+        self.tree.invalidate_rect(self.layout.window);
     }
 
     fn resize(&mut self, width: u32, height: u32, scale: f64) {
@@ -6462,6 +6500,43 @@ impl WindowApp {
         }
     }
 
+    /// Editor window `index` is `physical` pixels now: its surface and its
+    /// layout follow, at `scale` (the window's own when `None`).
+    ///
+    /// > *"it wasn't just soundfonts it was literally every built in window
+    /// > appearing squished by default and needing to be resized to force it
+    /// > to update"* (Ty, 2026-12-06)
+    ///
+    /// Every way a window's size changes comes here: the compositor's
+    /// `Resized`, a new scale, a size this program asked for and Wayland
+    /// applied on the spot (`request_editor_size`, no `Resized` after it),
+    /// and the check before each frame (`draw_editor`) for anything else.
+    fn editor_resized(&mut self, index: usize, physical: (u32, u32), scale: Option<f64>) {
+        let zoom = self.interface_zoom;
+        let Some(editor) = self.editors.get_mut(index) else {
+            return;
+        };
+        let scale = scale.unwrap_or_else(|| editor.window.scale_factor()) * zoom;
+        let frame = crate::layout::editor_frame(physical, scale, &self.options.theme.metrics);
+        self.context
+            .resize_surface(&mut editor.surface, frame.surface.0, frame.surface.1);
+        editor.panel = frame.panel;
+        editor.window.request_redraw();
+        self.relayout_editors();
+    }
+
+    /// Asks for editor window `index` to be `size`, and takes the answer
+    /// when it comes back at once — which on Wayland it always does, with no
+    /// `Resized` to follow (winit 0.30, `Window::request_inner_size`).
+    fn request_editor_size(&mut self, index: usize, size: winit::dpi::Size) {
+        let Some(editor) = self.editors.get(index) else {
+            return;
+        };
+        if let Some(applied) = editor.window.request_inner_size(size) {
+            self.editor_resized(index, (applied.width, applied.height), None);
+        }
+    }
+
     /// Refits every open editor window whose contents now want a different
     /// size from the one it was fitted to: the least it may be first, so the
     /// request is never under it, then the size itself.
@@ -6498,8 +6573,7 @@ impl WindowApp {
                 winit::dpi::LogicalSize::new(f64::from(a) * zoom, f64::from(b) * zoom)
             };
             editor.window.set_min_inner_size(Some(points(min_w, min_h)));
-            let _ = editor.window.request_inner_size(points(w, h));
-            editor.window.request_redraw();
+            self.request_editor_size(i, points(w, h).into());
         }
     }
 
@@ -7021,34 +7095,15 @@ impl WindowApp {
             WindowEvent::CloseRequested => self.close_editor(kind),
 
             WindowEvent::Resized(size) => {
-                let (w, h) = (size.width.max(1), size.height.max(1));
-                let scale = (editor.window.scale_factor() * self.interface_zoom) as f32;
-                let Some(editor) = self.editors.get_mut(index) else {
-                    return;
-                };
-                self.context.resize_surface(&mut editor.surface, w, h);
-                editor.panel = editor_window_layout(
-                    w as f32 / scale,
-                    h as f32 / scale,
-                    &self.options.theme.metrics,
-                );
-                editor.window.request_redraw();
-                self.relayout_editors();
+                self.editor_resized(index, (size.width, size.height), None);
             }
 
+            // The surface as well as the layout: a new scale is new pixels
+            // for the same points, and a surface left at the old count is a
+            // picture stretched over the window.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let size = editor.window.inner_size();
-                let Some(editor) = self.editors.get_mut(index) else {
-                    return;
-                };
-                let scale = (scale_factor * self.interface_zoom) as f32;
-                editor.panel = editor_window_layout(
-                    size.width as f32 / scale,
-                    size.height as f32 / scale,
-                    &self.options.theme.metrics,
-                );
-                editor.window.request_redraw();
-                self.relayout_editors();
+                self.editor_resized(index, (size.width, size.height), Some(scale_factor));
             }
 
             WindowEvent::CursorMoved { position, .. } => {
@@ -8105,6 +8160,17 @@ impl WindowApp {
     /// no measurable gain. §16.3's promise is about the *idle* window, and an
     /// editor that nobody is touching receives no events and draws no frames.
     fn draw_editor(&mut self, index: usize) {
+        // The window's own size before the surface's: a size that arrived
+        // with no event for it — and on Wayland one this program asked for
+        // never has one — is caught here, before a frame is stretched over
+        // it. See `editor_resized`.
+        if let Some(editor) = self.editors.get(index) {
+            let window = editor.window.inner_size();
+            let surface = (editor.surface.config.width, editor.surface.config.height);
+            if crate::layout::editor_frame_stale(surface, (window.width, window.height)) {
+                self.editor_resized(index, (window.width, window.height), None);
+            }
+        }
         self.shape_labels();
         // A window held above the others by `raise_editor` has now been drawn
         // there, so it goes back to being an ordinary window. Held for a frame
@@ -11145,6 +11211,7 @@ impl WindowApp {
         let listing = self.step_list_glides(dt);
         let panning = self.step_pan(dt);
         let menu = self.step_menu_spring(dt);
+        let zooming = self.step_zoom_glide(dt);
         let appearing = self.note_appearances();
         self.glide_views(dt)
             || scrolling
@@ -11154,6 +11221,7 @@ impl WindowApp {
             || listing
             || panning
             || menu
+            || zooming
             || appearing
     }
 
@@ -18005,17 +18073,17 @@ impl WindowApp {
             view.scale = scale;
         }
         let (w, h) = crate::layout::flopsynth_window_size(scale);
-        if let Some(editor) = self
+        if let Some(index) = self
             .editors
             .iter()
-            .find(|e| e.kind == EditorKind::Instrument)
+            .position(|e| e.kind == EditorKind::Instrument)
         {
             let size = winit::dpi::LogicalSize::new(
                 f64::from(w) * self.interface_zoom,
                 f64::from(h) * self.interface_zoom,
             );
-            editor.window.set_min_inner_size(Some(size));
-            let _ = editor.window.request_inner_size(size);
+            self.editors[index].window.set_min_inner_size(Some(size));
+            self.request_editor_size(index, size.into());
         }
         self.after_flop_structure();
     }

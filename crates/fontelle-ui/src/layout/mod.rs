@@ -766,6 +766,30 @@ pub const TUNE_MINIMUM: (u32, u32) = (900, 560);
 /// The same shape as a docked panel's, deliberately — the panels drawn into
 /// these windows are the ones that were drawn into the editor column, and they
 /// take a body rectangle either way.
+/// What an editor window draws into: its surface, in pixels, and its
+/// layout, in points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorFrame {
+    pub surface: (u32, u32),
+    pub panel: PanelLayout,
+}
+
+/// The frame for a window `physical` pixels big at `scale` pixels a point.
+pub fn editor_frame(physical: (u32, u32), scale: f64, metrics: &Metrics) -> EditorFrame {
+    let (w, h) = (physical.0.max(1), physical.1.max(1));
+    let scale = if scale > 0.0 { scale as f32 } else { 1.0 };
+    EditorFrame {
+        surface: (w, h),
+        panel: editor_window_layout(w as f32 / scale, h as f32 / scale, metrics),
+    }
+}
+
+/// Whether a surface of `surface` pixels no longer fits a window of
+/// `window` pixels.
+pub fn editor_frame_stale(surface: (u32, u32), window: (u32, u32)) -> bool {
+    window.0 > 0 && window.1 > 0 && surface != window
+}
+
 pub fn editor_window_layout(width: f32, height: f32, metrics: &Metrics) -> PanelLayout {
     panel(
         Rect::new(0.0, 0.0, width.max(0.0), height.max(0.0)),

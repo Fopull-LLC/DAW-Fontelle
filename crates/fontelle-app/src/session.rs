@@ -13893,6 +13893,11 @@ impl StudioHost for Session {
                     if let Err(e) = self.save_settings() {
                         self.message = Some(format!("could not write settings: {e}"));
                     }
+                    // So the window reads the row again: without it the
+                    // slider sat at the old value through the whole drag
+                    // (Ty, 2026-12-06: *"the slider visually didn't update
+                    // at all it stayed frozen"*).
+                    self.touch();
                 }
                 return;
             }

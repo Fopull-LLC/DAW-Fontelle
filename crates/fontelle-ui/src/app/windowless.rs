@@ -1097,6 +1097,31 @@ impl Windowless {
     }
 
     /// A press on settings row `index`, as a click on its control makes.
+    /// The interface scale the window is drawn at now.
+    pub fn interface_zoom(&self) -> f64 {
+        self.app.interface_zoom
+    }
+
+    /// What settings row `index`'s read-out says, as the window has it.
+    pub fn setting_detail(&self, index: usize) -> Option<String> {
+        self.app.settings.get(index).map(|row| row.detail.clone())
+    }
+
+    /// Where settings row `index`'s control is drawn.
+    pub fn setting_control_rect(&self, index: usize) -> Rect {
+        self.app.setting_control_area(index)
+    }
+
+    /// Settings slider `index` held and moved to `fraction` of its groove —
+    /// the press, the first time, and a drag after.
+    pub fn drag_setting_slider(&mut self, index: usize, fraction: f32) {
+        let area = self.app.setting_control_area(index);
+        let x = area.x + area.width * fraction.clamp(0.0, 1.0);
+        self.app.drag = super::Drag::SettingSlider(index);
+        self.app.drag_setting(index, x);
+        self.settle();
+    }
+
     pub fn press_setting(&mut self, index: usize) {
         self.app.press_setting_row(index, false);
         self.settle();
