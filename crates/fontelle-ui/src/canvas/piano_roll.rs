@@ -1543,6 +1543,11 @@ pub enum RollControl {
     /// Keeps notes in the key (lit), or lets them go out of it: the latched
     /// form of holding Alt. The rows stay shaded either way.
     Lock,
+    /// The roll pages with the playhead while the song plays — lit when on
+    /// (a user's report, 2026-12-07: *"a toggle to scroll the piano roll
+    /// with playback ... I'd also want to turn it off when I'm editing one
+    /// spot"*). Kept in the settings.
+    Follow,
     /// Opens the Tools panel: the transposer, the property offset, the
     /// randomizer, and the two importers. Carries a caret for the reason the
     /// lane chip does — a small box with a word in it is a read-out, and
@@ -1570,6 +1575,7 @@ impl RollControl {
             Self::Scale => "scale",
             Self::Chords => "chords",
             Self::Lock => "in key",
+            Self::Follow => "follow",
         }
     }
 
@@ -1594,6 +1600,8 @@ impl RollControl {
             Self::ZoomOutY => Icon::ArrowDown,
             Self::ZoomInY => Icon::ArrowUp,
             Self::Velocity => Icon::Sliders,
+            // A switch with a picture: the playhead and where it goes.
+            Self::Follow => Icon::Follow,
             // A slide is a *bend*: the glyph is the line that leaves one pitch
             // and arrives at another, which is what the note does.
             // Snap says its division, the lane chip says its property, and the
@@ -1644,6 +1652,7 @@ impl RollControl {
                 "Offer chords on each note you place \u{2014} hover to hear, click to write"
             }
             Self::Lock => "Keep notes in the key, or let them go out of it",
+            Self::Follow => "Scroll with the playhead while the song plays",
         })
     }
 
@@ -1661,6 +1670,7 @@ impl RollControl {
             Self::Tools => Action::ToolsPanel,
             Self::Chords => Action::SmartChords,
             Self::Lock => Action::ScaleLock,
+            Self::Follow => Action::FollowPlayhead,
             Self::ZoomInX | Self::ZoomInY => Action::ZoomIn,
             Self::ZoomOutX | Self::ZoomOutY => Action::ZoomOut,
             _ => return None,
@@ -1683,7 +1693,7 @@ pub struct ToolbarLayout {
 /// is which is the same one the icons themselves are chosen by.
 /// No FL slide chip: a note slides by its own path now (S while drawing,
 /// `docs/note-paths-plan.md`), and `A` still marks an old-style slide.
-const TOOLBAR: [(RollControl, f32); 19] = [
+const TOOLBAR: [(RollControl, f32); 20] = [
     (RollControl::Tool(Tool::Draw), 26.0),
     (RollControl::Tool(Tool::Paint), 26.0),
     (RollControl::Tool(Tool::Select), 26.0),
@@ -1694,6 +1704,8 @@ const TOOLBAR: [(RollControl, f32); 19] = [
     (RollControl::ZoomInX, 26.0),
     (RollControl::ZoomOutY, 26.0),
     (RollControl::ZoomInY, 26.0),
+    // With the other ways of looking: where the view goes while playing.
+    (RollControl::Follow, 26.0),
     (RollControl::Velocity, 26.0),
     (RollControl::Lane, 62.0),
     (RollControl::Ghost, 92.0),
@@ -1851,10 +1863,9 @@ enum Gesture {
     Moving {
         applied_tick: Tick,
         applied_key: i16,
-        /// Where the grabbed note started: what lands on the grid. A drag
-        /// moves the selection so that **this** sits on a line — a note
-        /// placed off the grid is dragged onto it — and every other note keeps
-        /// its distance from it.
+        /// Where the grabbed note started. A drag carries it from line to
+        /// line keeping its offset off the grid, or onto a line when pulled
+        /// there (`snapped_delta`); every other note keeps its distance.
         anchor: Tick,
         /// The limits, **measured once when the gesture started**.
         ///
@@ -1922,6 +1933,12 @@ enum Gesture {
         /// The notes are those whose bars stood level under the press — one,
         /// or a chord's bars standing on each other.
         single: Option<(Vec<NoteId>, f32)>,
+        /// Shift held at the press on a selection: every note's value then,
+        /// and the value the press itself was at. The drag moves them all by
+        /// how far the pointer has come since, instead of flattening them (a
+        /// user's report, 2026-12-07: *"make a chord hit harder without
+        /// losing the balance between its notes"*).
+        relative: Option<(Vec<(NoteId, i32)>, i32)>,
     },
     /// Dragging the seam between the grid and the lane. The lane's height is
     /// the window's to apply — the roll only says a drag is in progress, so a
@@ -2047,6 +2064,12 @@ pub struct PianoRoll {
     pub chord_extension: fontelle_types::chord::Extension,
     pub chord_voicing: fontelle_types::chord::Voicing,
     pub chord_inversion: fontelle_types::chord::Inversion,
+    /// A press on empty grid with notes selected only lets go of them, even
+    /// with the Draw or Paint tool — the next press draws. A preference, off
+    /// by default (a user's report, 2026-12-07: *"a click on empty
+    /// piano-roll space to clear the selection without also placing a
+    /// note"*). Set by the window from the settings.
+    pub deselect_first: bool,
     /// The note every newly drawn note is a copy of — see
     /// [`template`](Self::template).
     template: Note,
@@ -2099,6 +2122,10 @@ pub struct PianoRoll {
 /// about a hand's worth of jitter and well under one grid row.
 pub const CLICK_SLOP: f32 = 3.0;
 
+/// How close, in screen points, a dragged note's own start has to come to a
+/// grid line to be pulled onto it — see `snapped_delta`.
+pub const PULL_IN_PX: f32 = 6.0;
+
 impl PianoRoll {
     pub fn new(view: RollView) -> Self {
         Self {
@@ -2116,6 +2143,7 @@ impl PianoRoll {
             chord_extension: Default::default(),
             chord_voicing: Default::default(),
             chord_inversion: Default::default(),
+            deselect_first: false,
             template: BLANK_TEMPLATE,
             selection: Vec::new(),
             gesture: Gesture::None,
@@ -2686,6 +2714,7 @@ impl PianoRoll {
                 Vec::new()
             }
             RollHit::Empty { tick, key } => {
+                let had_selection = !self.selection.is_empty();
                 self.selection.clear();
                 // Ctrl on empty grid is a marquee whatever the tool, which is
                 // the FL habit; the Select tool does it without one.
@@ -2697,7 +2726,9 @@ impl PianoRoll {
                     };
                     return Vec::new();
                 }
-                if !matches!(self.tool, Tool::Draw | Tool::Paint) {
+                if !matches!(self.tool, Tool::Draw | Tool::Paint)
+                    || (self.deselect_first && had_selection)
+                {
                     self.gesture = Gesture::None;
                     return Vec::new();
                 }
@@ -2888,9 +2919,8 @@ impl PianoRoll {
                 if self.selection.is_empty() {
                     return Vec::new();
                 }
-                // Snap the *destination*, not the delta: a note that started
-                // off the grid should land on it, which is what dragging a
-                // sloppily-placed note onto the beat is for.
+                // Snap the distance, keeping the note's feel; pulled close to
+                // a line it lands on it — see `snapped_delta`.
                 let mut wanted_tick = self.snapped_delta(tick, anchor, limits);
                 let mut wanted_key = (i16::from(self.scaled_key(key, tick))
                     - i16::from(self.origin.1))
@@ -3153,6 +3183,23 @@ impl PianoRoll {
             (None, None) => Vec::new(),
         };
         let value = lane_value_of_y(self.lane_property, lane, y);
+        // Shift on a selection: nothing moves until the pointer does, and
+        // then everything by the same amount.
+        if self.modifiers.shift && locked.is_some() {
+            let property = self.lane_property;
+            let base: Vec<(NoteId, i32)> = ids
+                .iter()
+                .filter_map(|id| notes.get(*id).map(|n| (*id, property.of(n))))
+                .collect();
+            self.gesture = Gesture::Lane {
+                locked,
+                last: (x, y),
+                applied: base.clone(),
+                single: None,
+                relative: Some((base, value)),
+            };
+            return Vec::new();
+        }
         let wanted: Vec<(NoteId, i32)> = ids.into_iter().map(|id| (id, value)).collect();
         self.gesture = Gesture::Lane {
             locked,
@@ -3161,6 +3208,7 @@ impl PianoRoll {
             // the same pixel more often than not — asks for nothing again.
             applied: wanted.clone(),
             single,
+            relative: None,
         };
         self.lane_edits(wanted)
     }
@@ -3188,12 +3236,33 @@ impl PianoRoll {
             last,
             applied,
             single,
+            relative,
         } = &self.gesture
         else {
             return Vec::new();
         };
         let (locked, mut last, applied) = (locked.clone(), *last, applied.clone());
         let property = self.lane_property;
+        if let Some((base, from)) = relative.clone() {
+            let (min, max) = property.range();
+            let by = lane_value_of_y(property, lane, y) - from;
+            let wanted: Vec<(NoteId, i32)> = base
+                .iter()
+                .map(|(id, was)| (*id, (was + by).clamp(min, max)))
+                .collect();
+            let repeat = wanted == applied;
+            self.gesture = Gesture::Lane {
+                locked,
+                last: (x, y),
+                applied: wanted.clone(),
+                single: None,
+                relative: Some((base, from)),
+            };
+            if repeat {
+                return Vec::new();
+            }
+            return self.lane_edits(wanted);
+        }
         // Off sideways, past the brush: the press's one note lets go and the
         // stroke starts from where it was pressed.
         let single = match single.clone() {
@@ -3234,6 +3303,7 @@ impl PianoRoll {
                 wanted.clone()
             },
             single,
+            relative: None,
         };
         if repeat {
             return Vec::new();
@@ -3482,7 +3552,18 @@ impl PianoRoll {
         if phrase.is_empty() {
             return 0;
         }
+        let earliest = self
+            .selection
+            .iter()
+            .filter_map(|id| notes.get(*id))
+            .map(|n| n.start)
+            .min()
+            .unwrap_or(0);
         self.clipboard.put(phrase, None);
+        // From the *nearest* line, signed: a phrase pushed ahead of beat 1 is
+        // early for beat 1, not late for the sixteenth before it.
+        let lead = earliest - self.meter.snap(earliest, self.live_snap());
+        self.clipboard.set_lead(lead);
         self.clipboard.len()
     }
 
@@ -3509,7 +3590,10 @@ impl PianoRoll {
         if self.clipboard.is_empty() {
             return Vec::new();
         }
-        let at = self.meter.snap(at.max(0), self.live_snap()).max(0);
+        // The grid places the phrase and its lead keeps the feel; never
+        // before the clip, so an early phrase at the very start moves on.
+        let lead = self.clipboard.lead();
+        let at = (self.meter.snap(at.max(0), self.live_snap()) + lead).max(0);
         let notes: Vec<Note> = self
             .clipboard
             .notes()
@@ -3634,7 +3718,27 @@ impl PianoRoll {
         let snap = self.live_snap();
         let raw = pointer_tick - self.origin.0;
         let wanted = if super::grid_step(snap).is_some() {
-            self.meter.snap(anchor + raw, snap) - anchor
+            // Snap how far the note moves, not where it lands (a user's
+            // report, 2026-12-07: *"drag a note to another triplet position
+            // and have it stay exactly as early or late as it was"*). The
+            // note's home line is carried line to line and its offset from
+            // that line rides along, however many lines it crosses.
+            let home = self.meter.snap(anchor, snap);
+            let offset = anchor - home;
+            let carried = self.meter.snap(home + raw, snap) - home;
+            // The pull-in: brought deliberately to within a few pixels of a
+            // line, the note's own start lands on it. Capped at half the
+            // offset, so a plain drag — whose unsnapped start sits a whole
+            // offset off every line — never wanders into it.
+            let free = anchor + raw;
+            let nearest = self.meter.snap(free, snap);
+            let reach =
+                ((PULL_IN_PX / self.view.pixels_per_tick.max(1e-6)) as Tick).min(offset.abs() / 2);
+            if offset != 0 && (free - nearest).abs() <= reach {
+                nearest - anchor
+            } else {
+                carried
+            }
         } else {
             raw
         };

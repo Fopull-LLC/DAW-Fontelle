@@ -184,7 +184,8 @@ pub use preset_bar::{
 pub use settings_page::{
     SETTINGS_CLOSE, SETTINGS_EMPTY, SETTINGS_TITLE, SettingBadge, SettingsPageHit,
     SettingsPageLayout, SettingsPageRow, SettingsSection, settings_page_hit, settings_page_layout,
-    settings_page_row_height, settings_page_scroll_max, settings_page_scrolled, settings_sections,
+    settings_page_row_height, settings_page_row_top, settings_page_scroll_max,
+    settings_page_scrolled, settings_sections,
 };
 /// Where a zoom should land, given the grid it is zooming and where the
 /// pointer is.
@@ -262,17 +263,17 @@ pub use master_meter::{
 };
 pub use meter_view::{MeterView, grid_step};
 pub use mixer::{
-    CHAIN_DOT, CHAIN_DOT_GAP, FADER_DETENT_PX, InsertRowLayout, Jacks, MAX_FADER_DB, MAX_SEND_DB,
-    MAX_STRIP_WIDTH, MIN_FADER_DB, MIN_PATCH_HEIGHT, MIN_SEND_DB, MIN_STRIP_WIDTH, MixerControl,
-    MixerHit, MixerKey, MixerLayout, MixerRightClick, MixerStripLayout, MixerView, NamePress,
-    OPTIONS_WIDTH, OptionsHit, PAN_DETENT_PX, PATCH_HEIGHT, SEND_KNOB_TRAVEL, STRIP_WIDTH,
-    SendRowLayout, StripRoute, StripSources, TrackMenuRow, TrackOptionsLayout, cable_drop_target,
-    cable_unplugs, fader_db_at, fader_y_of_db, fed_by_caption, format_gain_db, format_mix,
-    format_pan, format_send_db, insert_mix_dial, mixer_cables, mixer_hit, mixer_key, mixer_layout,
-    mixer_layout_for, mixer_layout_view, mixer_right_click, mixer_zoomed, name_press,
-    output_row_caption, pan_at, pan_x_of, patch_height_at, route_strip, send_knob_db,
-    send_level_at, send_x_of_level, strip_drop_index, strip_sources, track_menu_rows,
-    unity_fraction,
+    CHAIN_DOT, CHAIN_DOT_GAP, FADER_DETENT_PX, FADER_SCALE_MARKS, InsertRowLayout, Jacks,
+    MAX_FADER_DB, MAX_SEND_DB, MAX_STRIP_WIDTH, MIN_FADER_DB, MIN_PATCH_HEIGHT, MIN_SEND_DB,
+    MIN_STRIP_WIDTH, MixerControl, MixerHit, MixerKey, MixerLayout, MixerRightClick,
+    MixerStripLayout, MixerView, NamePress, OPTIONS_WIDTH, OptionsHit, PAN_DETENT_PX, PATCH_HEIGHT,
+    SEND_KNOB_TRAVEL, STRIP_WIDTH, SendRowLayout, StripRoute, StripSources, TrackMenuRow,
+    TrackOptionsLayout, cable_drop_target, cable_unplugs, fader_db_at, fader_y_of_db,
+    fed_by_caption, format_gain_db, format_mix, format_pan, format_send_db, insert_mix_dial,
+    mixer_cables, mixer_hit, mixer_key, mixer_layout, mixer_layout_for, mixer_layout_view,
+    mixer_right_click, mixer_scale_style, mixer_zoomed, name_press, output_row_caption, pan_at,
+    pan_x_of, patch_height_at, route_strip, send_knob_db, send_level_at, send_x_of_level,
+    strip_drop_index, strip_sources, track_menu_rows, unity_fraction,
 };
 pub use note_clipboard::NoteClipboard;
 pub use notepad::{

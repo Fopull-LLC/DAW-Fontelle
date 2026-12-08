@@ -19,6 +19,56 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
+**2026-12-08 — the arranging-feel round, from a user's report (on main,
+not released; beta first).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.
+
+- **Grid-relative paste.** A copy keeps its first note's signed distance from
+  the nearest grid line (`NoteClipboard::lead`). A paste snaps, then adds the
+  lead back. A phrase copied on the grid pastes exactly as before.
+- **Grid-relative drag.** `PianoRoll::snapped_delta` snaps how far a note
+  moves: its home line is carried from line to line with its offset. There
+  is a pull-in (`PULL_IN_PX` = 6 px, capped at half the offset): bring the
+  note's own start that close to a line and it lands on the line.
+- **Focus without editing.** `App::take_focus_click` swallows the press that
+  brings the window back, on the roll's grid and lane and on the
+  arrangement's tracks only. It catches both event orders: a press while
+  unfocused (Wayland), and the first press within `FOCUS_CLICK_WINDOW`
+  (300 ms) of `Focused(true)`. Main-window events go through `focus_changed`.
+- **Follow the playhead.** `RollControl::Follow`, an icon chip
+  (`Icon::Follow`, a playhead with an arrow) beside the zooms, plus `Shift+F`
+  (`Action::FollowPlayhead`), and a settings row, all flipping
+  `Settings::follow_playhead`. `follow_playhead_in_roll` (in `frame_motion`)
+  pages the roll at seven eighths of the grid while playing, and holds still
+  while anything is held.
+- **Velocity without flattening.** Shift at the press on a selected bar
+  (`Gesture::Lane::relative`): every note moves by the pointer's travel since
+  the press, each clamped on its own.
+- **Readable levels.** `transport::meter_zone`/`meter_segments`: green, then
+  amber from −12, then red from −3, on the strips and the transport bar. The
+  transport bar's hold line takes its zone's colour. Strips gain
+  `meter_scale`/`fader_scale` beside the meter and fader (`METER_SCALE_MARKS`,
+  `FADER_SCALE_MARKS`), numbered at 9 px (`mixer_scale_style`). To make room
+  for the numbers, `STRIP_WIDTH` went from 76 to 84 and the meter from 22 to
+  18 px; seen in the headless dump. Amber is `Palette::meter_zone(Warn)`, derived from
+  the theme's two meter colours, so the theme format is unchanged.
+- **A preference: click empty space to deselect** (`deselect_first`, off by
+  default): with notes selected, a press on empty grid only lets go of them.
+- **New preferences after an update.** `SettingRow::since` names the release
+  a row arrived in (a beta's version, so a beta tester isn't asked again at
+  the release). `Session::note_version` keeps the rows newer than the last
+  version. Once the studio is up, `offer_new_settings` asks *Set up* / *Not
+  now*. Yes opens Settings on the row's section, scrolled to it, rows marked
+  with an accent plate and a *New* tag until the page closes. **Rule: a new
+  settings row in a release gets a `since` line.**
+- **Clip opened at the playhead.** `show_playhead_in_roll` brings an
+  off-screen playhead a quarter of the way in when a note clip opens. This is
+  my reading of the report, flagged to Ty in the plan's §9.
+- Settings format 14 (the two booleans).
+- Tests: `fontelle-ui` `roll_feel.rs` and `meter_zones.rs`; `fontelle-app`
+  `arranging_feel_window.rs`. The window tests were written first but only
+  ever failed by not compiling. A mutation check afterwards (each feature
+  switched off) failed 7 of the 17, one or more per feature.
+
 **2026-12-05, later — Ty's five beta requests, and the two he found
 testing them (released in 0.36.0).**
 

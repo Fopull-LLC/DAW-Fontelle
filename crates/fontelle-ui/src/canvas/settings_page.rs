@@ -137,6 +137,12 @@ pub fn settings_page_row_height(metrics: &Metrics) -> f32 {
     (metrics.row_height.round().max(1.0) * 2.0 + 2.0 * ROW_PAD * 0.75).round()
 }
 
+/// How far down its section's rows the `at`th row's top is, unscrolled:
+/// the scroll that brings it to the top of the body.
+pub fn settings_page_row_top(metrics: &Metrics, at: usize) -> f32 {
+    at as f32 * (settings_page_row_height(metrics) + ROW_GAP)
+}
+
 /// Lays the page out in `window`, showing `section`, scrolled `scroll`
 /// points down its rows.
 pub fn settings_page_layout(

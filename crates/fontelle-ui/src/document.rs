@@ -3982,6 +3982,26 @@ pub trait StudioHost: DocumentHost {
     fn sounds_placed_notes(&self) -> bool {
         false
     }
+    /// Whether a press on empty roll grid with notes selected only lets go
+    /// of them (`PianoRoll::deselect_first`). A preference, off by default.
+    fn deselects_first(&self) -> bool {
+        false
+    }
+    /// Whether the roll pages with the playhead while the song plays.
+    fn follows_playhead(&self) -> bool {
+        false
+    }
+    /// Sets it — the roll's follow chip — and keeps it.
+    fn set_follows_playhead(&mut self, on: bool) {
+        let _ = on;
+    }
+    /// The settings rows, by index in [`settings`](Self::settings), that the
+    /// update just installed added — what the window offers to set up once
+    /// the studio is open (`docs/arranging-feel-round.md` §8). Empty when
+    /// this launch is not an update's first, or it added none.
+    fn new_setting_rows(&self) -> Vec<usize> {
+        Vec::new()
+    }
     /// The song's melodic notes, as *Find my scale…* weighs them: every
     /// note clip's, drum kits left out.
     fn scale_notes(&self) -> Vec<fontelle_types::ScaleNote> {

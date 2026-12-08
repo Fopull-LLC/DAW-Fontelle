@@ -26,7 +26,10 @@ use crate::theme::Metrics;
 /// fader is somewhere new every time you look. It changes only when asked —
 /// Ctrl+wheel, like the arrangement ([`mixer_zoomed`]): *"currently youre
 /// only stuck to one size."*
-pub const STRIP_WIDTH: f32 = 76.0;
+///
+/// 84 since the scales beside the meter and fader (2026-12-08): room for a
+/// number either side of them without taking any from the fader.
+pub const STRIP_WIDTH: f32 = 84.0;
 
 /// The narrowest a zoom takes a strip: the mute and solo still side by side.
 pub const MIN_STRIP_WIDTH: f32 = 52.0;
@@ -152,7 +155,25 @@ const PAN_HEIGHT: f32 = 12.0;
 /// mostly fader: a press meant to choose the track moved its level instead.
 /// The meter is not a control, so every pixel given to it is a pixel that
 /// selects (see [`mixer_hit`]).
-const METER_WIDTH: f32 = 22.0;
+///
+/// 18 since the scales: one either side of the group, the meter's numbers
+/// beside it, and the two bars still easy to tell apart.
+const METER_WIDTH: f32 = 18.0;
+
+/// The narrowest a scale beside the fader or meter is worth drawing: room
+/// for its ticks. The numbers are drawn only where they fit too.
+const MIN_SCALE_WIDTH: f32 = 8.0;
+
+/// The size the scales' numbers are written at: smaller than the strip's
+/// small text, which wants a row to itself.
+pub fn mixer_scale_style() -> crate::text::TextStyle {
+    crate::text::TextStyle::new(9.0, crate::text::Weight::NORMAL)
+}
+
+/// The levels the fader's marks are drawn at, top to bottom: both ends,
+/// unity, and the steps between at the fader's own taper — never two
+/// within a few pixels of each other on a strip of ordinary height.
+pub const FADER_SCALE_MARKS: &[f32] = &[MAX_FADER_DB, 0.0, -6.0, -12.0, -24.0, -36.0, MIN_FADER_DB];
 
 /// How wide the fader's rail is, and so its handle: enough to grab, and no
 /// more — see [`METER_WIDTH`].
@@ -215,6 +236,13 @@ pub struct MixerStripLayout {
     pub handle: Rect,
     /// The level meter beside the fader.
     pub meter: Rect,
+    /// The meter's dB scale, right of it and as tall: where
+    /// [`crate::transport::METER_SCALE_MARKS`] are written. Empty on a strip
+    /// too narrow to spare it — given up before the fader is.
+    pub meter_scale: Rect,
+    /// The fader's marks, left of it and as tall, at
+    /// [`FADER_SCALE_MARKS`]. Empty likewise.
+    pub fader_scale: Rect,
     pub mute: Rect,
     pub solo: Rect,
     /// The gain read-out, in decibels. A label, not a control.
@@ -1106,6 +1134,21 @@ fn strip_layout(
     )
     .clamped();
 
+    // The two scales take the strip's body either side of the group (a
+    // user's report, 2026-12-07: *"labeled dB scales beside the mixer meters
+    // and markings beside the faders"*). Nothing is moved for them: on a
+    // strip too narrow for a mark they are simply not there.
+    let side = |from: f32, to: f32, of: Rect| {
+        let width = (to - from).max(0.0);
+        if width >= MIN_SCALE_WIDTH {
+            Rect::new(from, of.y, width, of.height).clamped()
+        } else {
+            Rect::new(from, of.y, 0.0, 0.0)
+        }
+    };
+    let fader_scale = side(middle.x, fader.x - 1.0, fader);
+    let meter_scale = side(meter.right() + 1.0, middle.right(), meter);
+
     // The handle is centred on the level and then clamped into the groove, so
     // a fader at either end still draws a whole handle rather than half of one
     // outside its own strip.
@@ -1124,6 +1167,8 @@ fn strip_layout(
         fader,
         handle,
         meter,
+        meter_scale,
+        fader_scale,
         mute,
         solo,
         value,

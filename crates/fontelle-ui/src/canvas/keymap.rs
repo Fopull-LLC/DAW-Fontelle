@@ -286,6 +286,9 @@ pub enum Action {
     /// Keep notes to the song's key, or let them go out of it (the latched
     /// form of holding Alt).
     ScaleLock,
+    /// The roll pages with the playhead while the song plays, or holds
+    /// still (`RollControl::Follow`).
+    FollowPlayhead,
     // --- editing ---
     SelectAll,
     Copy,
@@ -398,7 +401,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Self; 83] = [
+    pub const ALL: [Self; 84] = [
         Self::Play,
         Self::Stop,
         Self::Metronome,
@@ -430,6 +433,7 @@ impl Action {
         Self::Ghosts,
         Self::SmartChords,
         Self::ScaleLock,
+        Self::FollowPlayhead,
         Self::SelectAll,
         Self::Copy,
         Self::Cut,
@@ -521,6 +525,7 @@ impl Action {
             Self::Ghosts => "ghosts",
             Self::SmartChords => "smart-chords",
             Self::ScaleLock => "scale-lock",
+            Self::FollowPlayhead => "follow-playhead",
             Self::SelectAll => "select-all",
             Self::Copy => "copy",
             Self::Cut => "cut",
@@ -615,6 +620,7 @@ impl Action {
             Self::Ghosts => "Ghost notes from other clips",
             Self::SmartChords => "Chords offered on a placed note",
             Self::ScaleLock => "Keep notes in the key",
+            Self::FollowPlayhead => "Roll follows the playhead",
             Self::SelectAll => "Select every note",
             Self::Copy => "Copy",
             Self::Cut => "Cut",
@@ -756,6 +762,7 @@ impl Action {
             Self::Ghosts => &["O"],
             Self::SmartChords => &["H"],
             Self::ScaleLock => &["K"],
+            Self::FollowPlayhead => &["Shift+F"],
             Self::SelectAll => &["Ctrl+A"],
             Self::Copy => &["Ctrl+C"],
             Self::Cut => &["Ctrl+X"],

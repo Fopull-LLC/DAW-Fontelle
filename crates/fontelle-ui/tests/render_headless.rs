@@ -1027,6 +1027,7 @@ fn shoot_roll_spanned(
                 hover: None,
                 lane_menu: lane_menu.as_ref(),
                 tools_panel: tools_panel.as_ref(),
+                follow: false,
                 tools: &tools,
                 slice,
                 key_style: fontelle_ui::canvas::KeyStyle::Piano,
@@ -2368,6 +2369,18 @@ fn shoot_mixer_lit(
     }
     labels.ensure(&output_label, &theme.font, &mut text);
     labels.ensure("In: none", &theme.font, &mut text);
+    // The scales beside each meter and fader, as the window shapes them.
+    for db in fontelle_ui::transport::METER_SCALE_MARKS
+        .iter()
+        .chain(fontelle_ui::canvas::FADER_SCALE_MARKS)
+    {
+        labels.ensure_styled(
+            &fontelle_ui::transport::format_scale_db(*db),
+            &theme.font,
+            fontelle_ui::canvas::mixer_scale_style(),
+            &mut text,
+        );
+    }
     for s in &strips {
         labels.ensure(&s.name, &theme.font, &mut text);
         labels.ensure(&format_gain_db(s.gain_db), &theme.font, &mut text);
@@ -6450,6 +6463,7 @@ fn shoot_settings_page(theme: Theme, section: usize) -> Option<(Vec<u8>, Theme, 
                 focus: None,
                 dragging: None,
                 badges: &badges,
+                marked: &[],
             }),
             vocal_overlay: None,
         },
@@ -7391,7 +7405,7 @@ fn what_is_drawn_over_the_studio_stands_on_a_solid_ground_under_a_see_through_th
     for word in share_panel_words(ShareRole::Alone, &[]) {
         labels.ensure(&word, &theme.font, &mut text);
     }
-    let shoot = |notices: Notices<'_>, confirm: Option<(&str, &str)>| {
+    let shoot = |notices: Notices<'_>, confirm: Option<(&str, &str, &str)>| {
         let mut scene = vello::Scene::new();
         draw_window(
             &mut scene,
@@ -7513,7 +7527,7 @@ fn what_is_drawn_over_the_studio_stands_on_a_solid_ground_under_a_see_through_th
         "the save prompt",
     );
 
-    let question = shoot(Notices::default(), Some(("Delete it?", "Delete")));
+    let question = shoot(Notices::default(), Some(("Delete it?", "Delete", "Cancel")));
     ground(
         &question,
         confirm_layout(layout.window, &theme.metrics).frame,

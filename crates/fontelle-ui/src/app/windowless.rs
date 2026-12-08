@@ -921,6 +921,58 @@ impl Windowless {
         crate::canvas::settings_page_scroll_max(&self.app.settings_page_layout())
     }
 
+    /// The rows the settings page marks as new, while it is up.
+    pub fn settings_marked_rows(&self) -> Vec<usize> {
+        self.app
+            .settings_page
+            .as_ref()
+            .map(|page| page.marked.clone())
+            .unwrap_or_default()
+    }
+
+    /// The confirm modal's question, while one is up.
+    pub fn confirm_question(&self) -> Option<String> {
+        self.app.confirm.as_ref().map(|c| c.question.clone())
+    }
+
+    /// Answers the confirm modal: its confirm button, or its other one.
+    pub fn answer_confirm(&mut self, yes: bool) {
+        let l =
+            crate::canvas::confirm_layout(self.app.layout.window, &self.app.options.theme.metrics);
+        let at = if yes { l.confirm } else { l.cancel };
+        let (x, y) = (at.x + at.width / 2.0, at.y + at.height / 2.0);
+        self.app.cursor = (x, y);
+        self.app.press(winit::event::MouseButton::Left, x, y);
+        self.app.studio_released();
+        self.settle();
+    }
+
+    /// The window gaining or losing the keyboard focus, as the compositor
+    /// says it.
+    pub fn window_focused(&mut self, focused: bool) {
+        self.app.focus_changed(focused);
+        self.settle();
+    }
+
+    /// The transport playing or stopped, as the engine reports it.
+    pub fn set_playing(&mut self, playing: bool) {
+        self.app.view.playing = playing;
+    }
+
+    /// Whether the roll follows the playhead.
+    pub fn roll_follows_playhead(&self) -> bool {
+        self.document().follows_playhead()
+    }
+
+    /// Where clip `id`'s block is in the arrangement, on screen, if it is.
+    pub fn clip_rect(&self, id: fontelle_types::ClipId) -> Option<Rect> {
+        let grid = self.app.timeline_layout.grid;
+        let info = self.app.clips.iter().find(|c| c.id == id)?;
+        let block =
+            crate::canvas::clip_rect(&self.app.timeline.view, grid, info).intersection(&grid);
+        (!block.is_empty()).then_some(block)
+    }
+
     /// The section the page shows and how far it is scrolled, while it is up.
     pub fn settings_page_place(&self) -> Option<(usize, f32)> {
         self.app

@@ -165,8 +165,8 @@ pub struct Chrome<'a> {
     pub appear: Appear,
     /// A confirm modal's question, while one is up. Drawn last of all, over a
     /// scrim. See [`crate::canvas::confirm_layout`].
-    /// The question and the confirm button's word.
-    pub confirm: Option<(&'a str, &'a str)>,
+    /// The question, the confirm button's word and the other button's.
+    pub confirm: Option<(&'a str, &'a str, &'a str)>,
     /// Saving and long jobs: the progress card, "Saved!", and the prompt
     /// before leaving unsaved work. See [`Notices`].
     pub notices: Notices<'a>,
@@ -254,7 +254,13 @@ pub struct SettingsPageChrome<'a> {
     pub dragging: Option<usize>,
     /// A mark beside each row, parallel to `entries`; shorter is none.
     pub badges: &'a [Option<crate::canvas::SettingBadge>],
+    /// Rows to mark as new — the ones an update added, when its prompt
+    /// opened the page — by index in `entries`.
+    pub marked: &'a [usize],
 }
+
+/// The tag beside a row an update added.
+pub const SETTING_NEW_TAG: &str = "New";
 
 /// The shortcuts sheet (`canvas::keybinds`), as the window draws it.
 pub struct KeybindsChrome<'a> {
@@ -596,6 +602,8 @@ pub struct RollChrome<'a> {
     pub lane_menu: Option<&'a crate::canvas::LaneMenu>,
     /// The Tools panel, while it is open. Drawn last, like the menu.
     pub tools_panel: Option<&'a crate::canvas::ToolsDialog>,
+    /// Whether the roll follows the playhead: the follow chip is lit.
+    pub follow: bool,
     /// What the Tools panel is set to, which is where its rows read their
     /// names and values from.
     pub tools: &'a crate::canvas::Tools,
@@ -1174,8 +1182,16 @@ pub fn draw_window(scene: &mut Scene, theme: &Theme, layout: &WindowLayout, chro
     if let Some(flash) = chrome.notices.saved {
         draw_saved_flash(scene, theme, chrome.labels, flash);
     }
-    if let Some((question, button)) = chrome.confirm {
-        draw_confirm(scene, theme, chrome.labels, layout.window, question, button);
+    if let Some((question, button, cancel)) = chrome.confirm {
+        draw_confirm(
+            scene,
+            theme,
+            chrome.labels,
+            layout.window,
+            question,
+            button,
+            cancel,
+        );
     }
     if let Some(colour) = chrome.notices.sharing {
         let dot = crate::canvas::share_dot(chrome.transport.layout.share);
@@ -2079,6 +2095,13 @@ fn draw_settings_page(
                 on_control: true,
             });
         let focused = chrome.focus == Some(row.index) || chrome.dragging == Some(row.index);
+        let marked = chrome.marked.contains(&row.index);
+        if marked {
+            // Lit in the accent, so the rows an update added are found
+            // without reading the page.
+            fill_rect_rounded(scene, row.rect, m.corner_radius, p.accent.with_alpha(0x26));
+            stroke_rect_rounded(scene, row.rect.inset(0.75), m.corner_radius, 1.5, p.accent);
+        }
         if over_row || focused {
             fill_rect_rounded(
                 scene,
@@ -2121,6 +2144,19 @@ fn draw_settings_page(
                 centred_y(label_rect, text.height),
                 p.text,
             );
+            if marked && let Some(tag) = labels.get_small(SETTING_NEW_TAG) {
+                let pad = 5.0;
+                let pill = Rect::new(
+                    (label_rect.x + text.width + 8.0).round(),
+                    centred_y(label_rect, tag.height + 2.0),
+                    tag.width + pad * 2.0,
+                    tag.height + 2.0,
+                );
+                if pill.right() <= label_rect.right() {
+                    fill_rect_rounded(scene, pill, pill.height / 2.0, p.accent);
+                    draw_text(scene, tag, pill.x + pad, pill.y + 1.0, p.window);
+                }
+            }
         }
         if let Some(help) = chrome.help.get(row.index)
             && let Some(text) = labels.get_small(help)
@@ -2391,6 +2427,7 @@ fn draw_confirm(
     window: Rect,
     question: &str,
     button: &str,
+    cancel: &str,
 ) {
     // Drawn over other content: solid, whatever the theme's panels are.
     let solid = theme.palette.solid();
@@ -2415,7 +2452,7 @@ fn draw_confirm(
         );
     }
     let buttons = [
-        (l.cancel, CONFIRM_CANCEL, p.panel_header, p.text),
+        (l.cancel, cancel, p.panel_header, p.text),
         (l.confirm, button, p.accent, p.window),
     ];
     for (rect, word, fill, ink) in buttons {
@@ -6650,18 +6687,73 @@ fn draw_mixer_strip(
         fill_rect(scene, layout.meter, p.border);
         let bar = ((layout.meter.width - 1.0) / 2.0).max(0.0);
         for (channel, peak) in peaks.iter().enumerate() {
-            let fill = meter_fill(linear_db(*peak));
-            let height = layout.meter.height * fill;
+            let x = layout.meter.x + channel as f32 * (bar + 1.0);
+            // Green, amber, red up the bar, each where the level crossed
+            // into it — the transport bar's zones, so the two agree.
+            for (from, to, zone) in crate::transport::meter_segments(linear_db(*peak)) {
+                let bottom = layout.meter.bottom() - layout.meter.height * from;
+                let top = layout.meter.bottom() - layout.meter.height * to;
+                fill_rect(
+                    scene,
+                    Rect::new(x, top, bar, bottom - top),
+                    p.meter_zone(zone),
+                );
+            }
+        }
+    }
+
+    // --- the meter's scale and the fader's marks (a user's report,
+    // 2026-12-07: *"read both the signal level and the fader setting at a
+    // glance"*). A tick at each level, its number where it fits.
+    if !layout.meter_scale.is_empty() {
+        let scale = layout.meter_scale;
+        for db in crate::transport::METER_SCALE_MARKS {
+            let y = (layout.meter.bottom() - layout.meter.height * meter_fill(*db)).round();
             fill_rect(
                 scene,
-                Rect::new(
-                    layout.meter.x + channel as f32 * (bar + 1.0),
-                    layout.meter.bottom() - height,
-                    bar,
-                    height,
-                ),
-                if *peak >= 1.0 { p.meter_peak } else { p.meter },
+                Rect::new(scale.x, y, 3.0, 1.0),
+                p.meter_zone(crate::transport::meter_zone(*db))
+                    .with_alpha(0xc0),
             );
+            if let Some(text) = labels.get_styled(
+                &crate::transport::format_scale_db(*db),
+                crate::canvas::mixer_scale_style(),
+            ) && text.width <= scale.width - 4.0
+            {
+                let top = (y - text.height / 2.0).clamp(
+                    scale.y - text.height / 2.0,
+                    scale.bottom() - text.height / 2.0,
+                );
+                draw_text(scene, text, scale.x + 4.0, top, p.text_muted);
+            }
+        }
+    }
+    if !layout.fader_scale.is_empty() {
+        let scale = layout.fader_scale;
+        for db in crate::canvas::FADER_SCALE_MARKS {
+            let y = fader_y_of_db(layout.fader, *db).round();
+            fill_rect(
+                scene,
+                Rect::new(scale.right() - 3.0, y, 3.0, 1.0),
+                if *db == 0.0 { p.text } else { p.text_muted },
+            );
+            if let Some(text) = labels.get_styled(
+                &crate::transport::format_scale_db(*db),
+                crate::canvas::mixer_scale_style(),
+            ) && text.width <= scale.width - 4.0
+            {
+                let top = (y - text.height / 2.0).clamp(
+                    scale.y - text.height / 2.0,
+                    scale.bottom() - text.height / 2.0,
+                );
+                draw_text(
+                    scene,
+                    text,
+                    scale.right() - 4.0 - text.width,
+                    top,
+                    p.text_muted,
+                );
+            }
         }
     }
 
@@ -6814,22 +6906,30 @@ fn draw_meter(
     let lane = ((box_.height - gap) / 2.0).max(0.0);
     for (index, channel) in meters.iter().enumerate() {
         let y = box_.y + index as f32 * (lane + gap);
-        let fill = meter_fill(channel.level_db);
-        // Green until it is nearly there, then red. The limiter means a peak
-        // is not a disaster, but it is still the thing worth seeing.
-        let colour = if channel.level_db >= -3.0 {
-            p.meter_peak
-        } else {
-            p.meter
-        };
-        fill_rect(scene, Rect::new(box_.x, y, box_.width * fill, lane), colour);
+        // Each zone in its own colour along the bar, so a level crossing
+        // into amber or red shows where it crossed (`transport::meter_zone`).
+        for (from, to, zone) in crate::transport::meter_segments(channel.level_db) {
+            fill_rect(
+                scene,
+                Rect::new(
+                    box_.x + box_.width * from,
+                    y,
+                    box_.width * (to - from),
+                    lane,
+                ),
+                p.meter_zone(zone),
+            );
+        }
 
+        // The hold line in the colour of the level it holds: red only when
+        // what it holds was in the red (a user's report, 2026-12-07: *"the
+        // peak-hold line looks red at every level"*).
         let hold = meter_fill(channel.hold_db);
         if hold > 0.0 {
             fill_rect(
                 scene,
                 Rect::new(box_.x + box_.width * hold - 1.0, y, 1.0, lane),
-                p.meter_peak,
+                p.meter_zone(crate::transport::meter_zone(channel.hold_db)),
             );
         }
     }
@@ -7881,6 +7981,7 @@ fn draw_roll_toolbar(scene: &mut Scene, theme: &Theme, labels: &Labels, chrome: 
             RollControl::Scale => chrome.key.is_some(),
             RollControl::Chords => chrome.chords.smart,
             RollControl::Lock => chrome.chords.locked,
+            RollControl::Follow => chrome.follow,
             _ => false,
         };
         // The three read-out chips always carry their frame, whether or not

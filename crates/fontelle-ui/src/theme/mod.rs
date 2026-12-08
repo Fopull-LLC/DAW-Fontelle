@@ -300,6 +300,26 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The colour a meter draws `zone` in. Amber is not a colour of its own
+    /// in a theme — a new one would be a new theme format for every file out
+    /// there — so it is made here: a yellow hue at the brightness and
+    /// strength of the theme's own two meter colours, so it sits beside them
+    /// in a dark look and a light one alike.
+    pub fn meter_zone(&self, zone: crate::transport::MeterZone) -> Color {
+        use crate::transport::MeterZone;
+        match zone {
+            MeterZone::Safe => self.meter,
+            MeterZone::Hot => self.meter_peak,
+            MeterZone::Warn => {
+                let (_, s1, v1) = hsv(self.meter);
+                let (_, s2, v2) = hsv(self.meter_peak);
+                let s = ((s1 + s2) / 2.0).max(0.55);
+                let v = ((v1 + v2) / 2.0).max(0.6);
+                from_hsv(46.0, s, v)
+            }
+        }
+    }
+
     /// Every colour's name, as a theme file writes it.
     pub fn names(&self) -> Vec<String> {
         match serde_json::to_value(self) {
@@ -1827,4 +1847,44 @@ pub fn notepad_ink(theme: fontelle_types::NotepadTheme, palette: &Palette) -> No
             edge: palette.border,
         },
     }
+}
+
+/// Hue in degrees, saturation and value 0..=1.
+fn hsv(c: Color) -> (f32, f32, f32) {
+    let [r, g, b, _] = c.0;
+    let (r, g, b) = (
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    );
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+fn from_hsv(h: f32, s: f32, v: f32) -> Color {
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 % 6 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let byte = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color::rgb(byte(r), byte(g), byte(b))
 }

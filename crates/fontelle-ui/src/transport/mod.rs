@@ -31,6 +31,75 @@ use crate::theme::Metrics;
 /// unreadably compressed.
 pub const METER_FLOOR_DB: f32 = -60.0;
 
+/// Where a meter turns amber, in dBFS: loud, still with room.
+///
+/// A user's report (2026-12-07): *"the meter bars themselves should show
+/// when the signal moves into the yellow or red zone."* One set of zones for
+/// every meter — the mixer's strips and the transport bar's — so the two
+/// say the same thing about the same signal.
+pub const METER_WARN_DB: f32 = -12.0;
+
+/// Where it turns red: the transport bar's old warning point, near enough to
+/// full scale that the limiter is about to work.
+pub const METER_HOT_DB: f32 = -3.0;
+
+/// The levels the mixer's meter scale writes, top to bottom. Every one sits
+/// inside the meter's range, and the amber line is among them.
+pub const METER_SCALE_MARKS: &[f32] = &[0.0, -3.0, -6.0, -12.0, -24.0, -36.0, -48.0];
+
+/// Which zone a level is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterZone {
+    Safe,
+    Warn,
+    Hot,
+}
+
+pub fn meter_zone(db: f32) -> MeterZone {
+    if db >= METER_HOT_DB {
+        MeterZone::Hot
+    } else if db >= METER_WARN_DB {
+        MeterZone::Warn
+    } else {
+        MeterZone::Safe
+    }
+}
+
+/// A bar filled to `db`, as the stretches of each zone it covers: `(from,
+/// to, zone)` along the bar, 0..=1, contiguous, quietest first. Empty for
+/// silence.
+pub fn meter_segments(db: f32) -> Vec<(f32, f32, MeterZone)> {
+    let top = meter_fill(db);
+    let mut out = Vec::new();
+    let mut from = 0.0;
+    for (edge, zone) in [
+        (meter_fill(METER_WARN_DB), MeterZone::Safe),
+        (meter_fill(METER_HOT_DB), MeterZone::Warn),
+        (1.0, MeterZone::Hot),
+    ] {
+        if top <= from {
+            break;
+        }
+        let to = top.min(edge);
+        if to > from {
+            out.push((from, to, zone));
+        }
+        from = edge;
+    }
+    out
+}
+
+/// What a scale beside a meter or fader writes for `db`: whole decibels,
+/// a plus above zero, nothing more — the room is a dozen points wide.
+pub fn format_scale_db(db: f32) -> String {
+    let whole = db.round() as i32;
+    if whole > 0 {
+        format!("+{whole}")
+    } else {
+        format!("{whole}")
+    }
+}
+
 /// How fast a peak meter falls.
 ///
 /// It was 20 dB a second — PPM ballistics, three seconds from full scale to

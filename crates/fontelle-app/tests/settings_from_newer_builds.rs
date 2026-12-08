@@ -20,7 +20,7 @@ use fontelle_types::{EffectKind, Favorite, InstrumentKind};
 /// two it knows; a field it has never heard of; and a known field holding a
 /// value of a kind this build cannot read.
 const FROM_A_NEWER_BUILD: &str = r#"{
-  "format_version": 13,
+  "format_version": 14,
   "soundfont_dirs": ["/music/sf2"],
   "projects_dir": "/music/songs",
   "theme": null,

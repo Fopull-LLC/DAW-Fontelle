@@ -757,6 +757,9 @@ pub struct Session {
     /// Whether this launch is a newer version's first (`note_version`): the
     /// start menu says *Updated to* (hub card 0620).
     just_updated: bool,
+    /// The settings rows that update added (`SettingRow::since`), for the
+    /// window's offer to set them up. Empty unless `just_updated`.
+    new_rows: Vec<crate::settings::SettingRow>,
     /// What sends the install ping — `curl`, given by `main`
     /// ([`with_ping_sender`](Session::with_ping_sender)). `None` sends
     /// nothing, so no test can count itself as an install.
@@ -1154,6 +1157,19 @@ impl Session {
                 self.message = Some(format!("could not write settings: {e}"));
             }
             self.touch();
+            return;
+        }
+        if *row == crate::settings::SettingRow::DeselectFirst {
+            self.settings.deselect_first = !self.settings.deselect_first;
+            if let Err(e) = self.save_settings() {
+                self.message = Some(format!("could not write settings: {e}"));
+            }
+            self.touch();
+            return;
+        }
+        if *row == crate::settings::SettingRow::FollowPlayhead {
+            let on = !self.settings.follow_playhead;
+            self.set_follows_playhead(on);
             return;
         }
         if *row == crate::settings::SettingRow::SoundPlacedNotes {
@@ -1937,6 +1953,7 @@ impl Session {
             graphics_asked: false,
             restart_request: false,
             just_updated: false,
+            new_rows: Vec::new(),
             ping_sender: None,
             ping_grace: crate::install_ping::NOTICE_GRACE,
             ping_due_at: None,
@@ -2549,6 +2566,12 @@ impl Session {
     pub fn note_version(&mut self, current: &str) {
         let before = self.settings.last_version.clone();
         self.just_updated = self.settings.note_version(current);
+        self.new_rows = match &before {
+            Some(before) if self.just_updated => {
+                crate::settings::rows_added_between(&crate::settings::SETTING_ROWS, before, current)
+            }
+            _ => Vec::new(),
+        };
         if self.settings.last_version != before
             && let Err(e) = self.save_settings()
         {
@@ -13851,6 +13874,10 @@ impl StudioHost for Session {
                 K::Switch => SettingControl::Switch {
                     on: if *row == crate::settings::SettingRow::SoundPlacedNotes {
                         self.settings.sound_placed_notes
+                    } else if *row == crate::settings::SettingRow::DeselectFirst {
+                        self.settings.deselect_first
+                    } else if *row == crate::settings::SettingRow::FollowPlayhead {
+                        self.settings.follow_playhead
                     } else if *row == crate::settings::SettingRow::HoldBackdrops {
                         self.settings.hold_backdrops_while_playing
                     } else if *row == crate::settings::SettingRow::DiscordStatus {
@@ -17376,6 +17403,33 @@ impl StudioHost for Session {
 
     fn sounds_placed_notes(&self) -> bool {
         self.settings.sound_placed_notes
+    }
+
+    fn deselects_first(&self) -> bool {
+        self.settings.deselect_first
+    }
+
+    fn follows_playhead(&self) -> bool {
+        self.settings.follow_playhead
+    }
+
+    fn set_follows_playhead(&mut self, on: bool) {
+        if self.settings.follow_playhead == on {
+            return;
+        }
+        self.settings.follow_playhead = on;
+        if let Err(e) = self.save_settings() {
+            self.message = Some(format!("could not write settings: {e}"));
+        }
+        self.touch();
+    }
+
+    fn new_setting_rows(&self) -> Vec<usize> {
+        let rows = self.setting_rows();
+        self.new_rows
+            .iter()
+            .filter_map(|new| rows.iter().position(|row| row == new))
+            .collect()
     }
 
     fn scale_notes(&self) -> Vec<fontelle_types::ScaleNote> {

@@ -1398,6 +1398,14 @@ fn system_cursor(wanted: Pointer) -> winit::window::CursorIcon {
     }
 }
 
+/// How long after the window comes back a press still counts as the one
+/// that brought it back — see `App::take_focus_click`.
+/// The two buttons of the prompt after an update that added preferences.
+const NEW_SETTINGS_YES: &str = "Set up";
+const NEW_SETTINGS_NO: &str = "Not now";
+
+const FOCUS_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// A transient banner that says what a press just did, and — when the action
 /// can be taken back — offers an Undo for a few seconds. See
 /// [`crate::canvas::toast_layout`].
@@ -1413,6 +1421,8 @@ struct Confirm {
     question: String,
     /// The confirm button's word.
     button: &'static str,
+    /// The other button's: Cancel, or Not now where nothing is lost by it.
+    cancel: &'static str,
     then: ConfirmThen,
 }
 
@@ -1422,6 +1432,8 @@ enum ConfirmThen {
     Setting(usize),
     /// End or leave the session, then carry on leaving for `Leave`.
     EndSession(Leave),
+    /// Open Settings on these rows, the ones an update added, marked.
+    SetUpSettings(Vec<usize>),
 }
 
 /// The guide page while it is up (`canvas::guide`): the section it shows,
@@ -1505,6 +1517,9 @@ struct SettingsPage {
     section: usize,
     scroll: f32,
     hover: Option<crate::canvas::SettingsPageHit>,
+    /// Rows to mark as new, by index in the host's list — the ones an update
+    /// added, while the page its prompt opened is up.
+    marked: Vec<usize>,
 }
 
 /// How long a sentence on the status line holds before the browser's own
@@ -1735,6 +1750,9 @@ pub struct WindowApp {
     toast: Option<Toast>,
     /// The modal shown before an action that cannot be undone by a click.
     confirm: Option<Confirm>,
+    /// Whether this run has offered to set up an update's new preferences
+    /// (`offer_new_settings`) — or found it had none to offer.
+    new_settings_offered: bool,
     /// The prompt before leaving unsaved work: what was being left to do,
     /// and the question as it is drawn.
     save_prompt: Option<(Leave, String)>,
@@ -2266,6 +2284,13 @@ pub struct WindowApp {
     /// Whether anybody can see the window — what lets a moving backdrop
     /// hold the loop awake ([`crate::backdrop::backdrop_wake`]).
     sight: crate::backdrop::WindowSight,
+    /// When the window last came back from another program, for the first
+    /// press after it (`take_focus_click`). `None` once a press has had it.
+    focus_gained_at: Option<std::time::Instant>,
+    /// A press arrived while the window was not focused — Wayland can send
+    /// the button before the keyboard enter — and was already the one that
+    /// brought it back, so the focus that follows arms nothing.
+    pressed_unfocused: bool,
     /// The host's [`crate::backdrop::Motion`], read each pass.
     motion: crate::backdrop::Motion,
     /// When the next moving-backdrop frame is due, while one is.
@@ -2894,6 +2919,7 @@ impl WindowApp {
             audio_block_drag: None,
             toast: None,
             confirm: None,
+            new_settings_offered: false,
             save_prompt: None,
             update_restart_tried: false,
             share_open: false,
@@ -3101,6 +3127,8 @@ impl WindowApp {
             backdrop_clock: Default::default(),
             // Seen until the compositor says otherwise: a window that opens
             // without focus gets a Focused(false) to say so.
+            focus_gained_at: None,
+            pressed_unfocused: false,
             sight: crate::backdrop::WindowSight {
                 focused: true,
                 occluded: false,
@@ -4104,6 +4132,7 @@ impl WindowApp {
                     hover: self.hover_control,
                     lane_menu: self.lane_menu.as_ref(),
                     tools_panel: self.tools_panel.as_ref(),
+                    follow: doc.follows_playhead(),
                     tools: &self.tools,
                     slice: self.roll.slice_stroke(),
                     live_keys: self.live_keys,
@@ -4304,7 +4333,7 @@ impl WindowApp {
                 confirm: self
                     .confirm
                     .as_ref()
-                    .map(|c| (c.question.as_str(), c.button)),
+                    .map(|c| (c.question.as_str(), c.button, c.cancel)),
                 notices: crate::render::Notices {
                     job: self.job.as_ref().map(|j| (j.label.as_str(), j.fraction)),
                     saved: self.saved_at.and_then(|at| {
@@ -4422,6 +4451,7 @@ impl WindowApp {
                             _ => None,
                         },
                         badges: &self.settings_badges,
+                        marked: &page.marked,
                     }
                 }),
                 vocal_overlay: vocal::vocal_overlay_of(&self.vocal_edit),
@@ -4565,6 +4595,7 @@ impl WindowApp {
     /// view *and* the meter state, because a meter still falling after the
     /// last note is something moving even though the transport is not.
     fn tick(&mut self) {
+        self.offer_new_settings();
         self.follow_automation(false);
         self.refresh_suite_rows();
         self.poll_welcome();
@@ -5797,29 +5828,7 @@ impl ApplicationHandler for WindowApp {
             // dialog, a window drag. Without this the drag stays armed and the
             // next pointer move continues it with the button already up, which
             // is a note that follows the mouse around on its own.
-            WindowEvent::Focused(true) => {
-                self.sight.focused = true;
-            }
-            WindowEvent::Focused(false) => {
-                self.sight.focused = false;
-                self.drag = Drag::None;
-                if self.carried_cable.take().is_some() {
-                    self.cables.let_go();
-                }
-                self.carry = None;
-                self.end_edge_scroll();
-                self.knob = None;
-                self.flop_knob = None;
-                self.roll.release();
-                self.timeline.release();
-                self.silence_audition();
-                if let Some(doc) = &mut self.options.document {
-                    doc.end_gesture();
-                }
-                self.update_cursor();
-                self.tree.invalidate(PANEL);
-                self.request_redraw_if_dirty();
-            }
+            WindowEvent::Focused(focused) => self.focus_changed(focused),
 
             // A file dragged onto the window. The **only** way into Fontelle
             // that does not begin with a folder somebody configured, which is
@@ -9695,6 +9704,8 @@ impl WindowApp {
             );
             self.labels
                 .ensure_small(crate::canvas::SETTINGS_EMPTY, &font, &mut self.text);
+            self.labels
+                .ensure_small(crate::render::SETTING_NEW_TAG, &font, &mut self.text);
             if !self.settings_status.is_empty() {
                 let status = self.settings_status.clone();
                 self.labels.ensure_small(&status, &font, &mut self.text);
@@ -10119,6 +10130,18 @@ impl WindowApp {
                 }
                 self.labels
                     .ensure(&format_gain_db(strip.gain_db), &font, &mut self.text);
+                // The scales beside the meter and fader.
+                for db in crate::transport::METER_SCALE_MARKS
+                    .iter()
+                    .chain(crate::canvas::FADER_SCALE_MARKS)
+                {
+                    self.labels.ensure_styled(
+                        &crate::transport::format_scale_db(*db),
+                        &font,
+                        crate::canvas::mixer_scale_style(),
+                        &mut self.text,
+                    );
+                }
                 if self.drag == Drag::Pan(index) {
                     self.labels
                         .ensure(&format_pan(strip.pan), &font, &mut self.text);
@@ -10348,11 +10371,7 @@ impl WindowApp {
         if let Some(confirm) = &self.confirm {
             let question = confirm.question.clone();
             want(&mut self.labels, &mut self.text, &question);
-            want(
-                &mut self.labels,
-                &mut self.text,
-                crate::render::CONFIRM_CANCEL,
-            );
+            want(&mut self.labels, &mut self.text, confirm.cancel);
             want(&mut self.labels, &mut self.text, confirm.button);
         }
         // The hover tip. Shaped while it is *pending* rather than when it
@@ -11213,6 +11232,7 @@ impl WindowApp {
         let menu = self.step_menu_spring(dt);
         let zooming = self.step_zoom_glide(dt);
         let appearing = self.note_appearances();
+        self.follow_playhead_in_roll();
         self.glide_views(dt)
             || scrolling
             || flying
@@ -11862,6 +11882,67 @@ impl WindowApp {
         true
     }
 
+    /// The main window gained or lost the keyboard focus.
+    ///
+    /// Losing it: the compositor took the pointer away mid-gesture — an
+    /// alt-tab, a dialog, a window drag. Without this the drag stays armed
+    /// and the next pointer move continues it with the button already up,
+    /// which is a note that follows the mouse around on its own.
+    ///
+    /// Gaining it arms [`take_focus_click`](Self::take_focus_click).
+    pub(crate) fn focus_changed(&mut self, focused: bool) {
+        if focused {
+            if !self.sight.focused && !self.pressed_unfocused {
+                self.focus_gained_at = Some(std::time::Instant::now());
+            }
+            self.pressed_unfocused = false;
+            self.sight.focused = true;
+            return;
+        }
+        self.focus_gained_at = None;
+        self.pressed_unfocused = false;
+        self.sight.focused = false;
+        self.drag = Drag::None;
+        if self.carried_cable.take().is_some() {
+            self.cables.let_go();
+        }
+        self.carry = None;
+        self.end_edge_scroll();
+        self.knob = None;
+        self.flop_knob = None;
+        self.roll.release();
+        self.timeline.release();
+        self.silence_audition();
+        if let Some(doc) = &mut self.options.document {
+            doc.end_gesture();
+        }
+        self.update_cursor();
+        self.tree.invalidate(PANEL);
+        self.request_redraw_if_dirty();
+    }
+
+    /// Whether this press is the one that brought the window back from
+    /// another program — and so, on something that edits, does nothing but
+    /// focus (a user's report, 2026-12-07: *"when I come back to Fontelle
+    /// from another window by clicking the piano roll, I'd like that first
+    /// click to focus the app without drawing a note"*).
+    ///
+    /// Both orders the platforms deliver are caught: a press while the window
+    /// is still unfocused (Wayland may send the button before the keyboard
+    /// enter), and the first press within [`FOCUS_CLICK_WINDOW`] of the focus
+    /// arriving (X11, Windows, macOS, where the focus comes first). A focus
+    /// that came from the keyboard is long gone by the time a hand reaches
+    /// the mouse.
+    fn take_focus_click(&mut self) -> bool {
+        if !self.sight.focused {
+            self.pressed_unfocused = true;
+            return true;
+        }
+        self.focus_gained_at
+            .take()
+            .is_some_and(|at| at.elapsed() < FOCUS_CLICK_WINDOW)
+    }
+
     fn press(&mut self, button: winit::event::MouseButton, x: f32, y: f32) {
         // A click already hears its row; the rest after it must not again.
         if let Some((_, _, heard)) = &mut self.hover_hear {
@@ -11884,6 +11965,7 @@ impl WindowApp {
         }
         self.drag = Drag::None;
         self.end_edge_scroll();
+        let focus_click = self.take_focus_click();
         // A row held since a drag was let go outside the window: this click
         // puts it down (left) or lets it go (anything else), and is spent.
         if self.held.is_some() {
@@ -12225,6 +12307,11 @@ impl WindowApp {
         };
 
         if self.layout.timeline.frame.contains(x, y) {
+            // The first click back only focuses, on the tracks themselves;
+            // the arrangement's ruler, headers and buttons still answer it.
+            if focus_click && self.timeline_layout.grid.contains(x, y) {
+                return;
+            }
             self.press_timeline(button, x, y);
             return;
         }
@@ -12320,6 +12407,9 @@ impl WindowApp {
                 return;
             }
             if self.roll_layout.velocity.contains(x, y) {
+                if focus_click {
+                    return;
+                }
                 self.drag = Drag::Lane;
                 self.press_lane(x, y);
                 return;
@@ -12358,6 +12448,9 @@ impl WindowApp {
             }
             return;
         } else if self.roll_layout.velocity.contains(x, y) || self.roll_layout.keys.contains(x, y) {
+            return;
+        }
+        if focus_click && self.roll_layout.grid.contains(x, y) {
             return;
         }
         self.drag = Drag::Roll;
@@ -19455,6 +19548,9 @@ impl WindowApp {
             }
             self.refresh_studio();
             self.relayout_panels();
+            if kind == Some(crate::document::ClipKind::Notes) {
+                self.show_playhead_in_roll();
+            }
             // A vocal part opens framed on its notes; any other clip's
             // pending frame is dropped.
             self.frame_vocal_if_pending();
@@ -19839,6 +19935,7 @@ impl WindowApp {
             section,
             scroll: 0.0,
             hover: None,
+            marked: Vec::new(),
         });
         self.page_spring = crate::canvas::SpringScroll::default();
         // The rows are read on a revision change; ask for them now, so a page
@@ -19893,6 +19990,76 @@ impl WindowApp {
         self.page_spring.set_max(max);
         self.page_spring.jump_to(at);
         self.sync_page_spring();
+    }
+
+    /// Once the studio is in front of somebody after an update — the start
+    /// menu gone, nothing else asking — offers to set up the preferences the
+    /// update added (Ty, 2026-12-07: *"when theres new preference settings
+    /// added and a user updates, it should tell them ... and ask if youd like
+    /// to set them up"*). Asked once a run; the host says which rows are new
+    /// only on an update's first launch, so once an update.
+    fn offer_new_settings(&mut self) {
+        if self.new_settings_offered
+            || self.welcome.is_some()
+            || self.tour.is_some()
+            || self.confirm.is_some()
+            || self.save_prompt.is_some()
+            || self.settings_page.is_some()
+        {
+            return;
+        }
+        let Some(doc) = &self.options.document else {
+            return;
+        };
+        self.new_settings_offered = true;
+        let rows = doc.new_setting_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let question = if rows.len() == 1 {
+            "This update added a new preference. Set it up now?".to_string()
+        } else {
+            format!(
+                "This update added {} new preferences. Set them up now?",
+                rows.len()
+            )
+        };
+        self.confirm = Some(Confirm {
+            question,
+            button: NEW_SETTINGS_YES,
+            cancel: NEW_SETTINGS_NO,
+            then: ConfirmThen::SetUpSettings(rows),
+        });
+        self.tree.invalidate_rect(self.layout.window);
+        self.request_redraw_if_dirty();
+    }
+
+    /// Opens Settings on the first of `rows`' section, scrolled so it is in
+    /// sight, with every one of them marked until the page closes.
+    fn open_new_settings(&mut self, rows: Vec<usize>) {
+        let Some(&first) = rows.first() else {
+            return;
+        };
+        self.open_settings_page(0);
+        let sections = crate::canvas::settings_sections(&self.settings_controls);
+        let Some(section) = sections.iter().position(|s| s.rows.contains(&first)) else {
+            return;
+        };
+        let at = first - sections[section].rows.start;
+        if let Some(page) = &mut self.settings_page {
+            page.section = section;
+            page.marked = rows;
+        }
+        let top = crate::canvas::settings_page_row_top(&self.options.theme.metrics, at);
+        let max = crate::canvas::settings_page_scroll_max(&self.settings_page_layout());
+        let scroll = top.clamp(0.0, max);
+        if let Some(page) = &mut self.settings_page {
+            page.scroll = scroll;
+        }
+        self.page_spring.set_max(max);
+        self.page_spring.jump_to(scroll);
+        self.sync_page_spring();
+        self.tree.invalidate_rect(self.layout.window);
     }
 
     fn close_settings_page(&mut self) {
@@ -20858,6 +21025,8 @@ impl WindowApp {
             crate::canvas::hit_test(&self.roll.view, self.roll_layout.grid, doc.notes(), x, y),
             crate::canvas::RollHit::Note(..)
         );
+        // Read on every press, so the settings row is in force at once.
+        self.roll.deselect_first = doc.deselects_first();
         let edits = if doubled && on_note && matches!(self.roll.tool, Tool::Draw | Tool::Select) {
             self.roll
                 .double_press(x, y, self.roll_layout.grid, doc.notes())
@@ -21752,6 +21921,7 @@ impl WindowApp {
                     self.read_session_now();
                     self.leave_unsaved(what);
                 }
+                ConfirmThen::SetUpSettings(rows) => self.open_new_settings(rows),
             }
         }
         self.request_redraw_if_dirty();
@@ -21870,6 +22040,7 @@ impl WindowApp {
             self.confirm = Some(Confirm {
                 question,
                 button: crate::render::CONFIRM_REMOVE,
+                cancel: crate::render::CONFIRM_CANCEL,
                 then: ConfirmThen::Setting(index),
             });
             self.tree.invalidate_rect(self.layout.window);
@@ -26104,7 +26275,82 @@ impl WindowApp {
             RollControl::Scale => self.open_key_menu(MenuTarget::KeyScale),
             RollControl::Chords => self.toggle_smart_chords(),
             RollControl::Lock => self.toggle_scale_lock(),
+            RollControl::Follow => self.toggle_follow_playhead(),
         }
+    }
+
+    /// The roll's follow chip, `Shift+F`, and the settings row all flip the
+    /// one setting.
+    fn toggle_follow_playhead(&mut self) {
+        let Some(doc) = &mut self.options.document else {
+            return;
+        };
+        let on = !doc.follows_playhead();
+        doc.set_follows_playhead(on);
+        self.status = if on {
+            "The roll follows the playhead while the song plays".to_string()
+        } else {
+            "The roll stays where you put it".to_string()
+        };
+        self.tree.invalidate(PANEL);
+    }
+
+    /// A clip just opened from the arrangement with the playhead inside it:
+    /// if the roll's scroll — kept from whatever was open before — leaves
+    /// the playhead off screen, it is brought a quarter of the way in (a
+    /// user's report, 2026-12-07: *"if the playhead is inside the clip, show
+    /// that part of the clip so I don't have to scroll to find it"*). A
+    /// playhead already in sight moves nothing.
+    fn show_playhead_in_roll(&mut self) {
+        let Some(doc) = &self.options.document else {
+            return;
+        };
+        let Some(tick) = doc.playhead_tick(self.view.position_sample) else {
+            return;
+        };
+        let grid = self.roll_layout.grid;
+        let v = &mut self.roll.view;
+        let shown = (grid.width / v.pixels_per_tick.max(1e-6)) as fontelle_types::Tick;
+        if shown <= 0 || (v.scroll_tick..v.scroll_tick + shown).contains(&tick) {
+            return;
+        }
+        v.scroll_tick = (tick - shown / 4).max(0);
+        self.tree.invalidate(PANEL);
+    }
+
+    /// While the song plays with following on, pages the roll so the
+    /// playhead stays in sight: once it reaches the last eighth of the grid
+    /// (or is off either edge), the view jumps so it sits an eighth in from
+    /// the left. A page rather than a crawl, so notes hold still long enough
+    /// to read.
+    ///
+    /// It holds still while anything is held — a note dragged during
+    /// playback stays under the hand.
+    fn follow_playhead_in_roll(&mut self) {
+        if !self.view.playing || self.drag != Drag::None || self.tab != EditorTab::Roll {
+            return;
+        }
+        let Some(doc) = &self.options.document else {
+            return;
+        };
+        if !doc.follows_playhead() {
+            return;
+        }
+        let Some(tick) = doc.playhead_tick(self.view.position_sample) else {
+            return;
+        };
+        let grid = self.roll_layout.grid;
+        let v = &mut self.roll.view;
+        let shown = (grid.width / v.pixels_per_tick.max(1e-6)) as fontelle_types::Tick;
+        if shown <= 0 {
+            return;
+        }
+        let lead = shown / 8;
+        if tick >= v.scroll_tick && tick < v.scroll_tick + shown - lead {
+            return;
+        }
+        v.scroll_tick = (tick - lead).max(0);
+        self.tree.invalidate(PANEL);
     }
 
     /// Opens the lane chip's menu, or shuts it if it is already open.
@@ -28065,6 +28311,7 @@ impl WindowApp {
             Action::Ghosts => self.cycle_ghosts(),
             Action::SmartChords => self.toggle_smart_chords(),
             Action::ScaleLock => self.toggle_scale_lock(),
+            Action::FollowPlayhead => self.toggle_follow_playhead(),
             // `A` for a slide by default: `S` is the snap and every other
             // letter in the word is a tool. FL uses a right-click menu, which
             // this window does not have yet.
@@ -28966,6 +29213,7 @@ impl WindowApp {
             self.confirm = Some(Confirm {
                 question,
                 button,
+                cancel: crate::render::CONFIRM_CANCEL,
                 then: ConfirmThen::EndSession(what),
             });
             self.tree.invalidate_rect(self.layout.window);

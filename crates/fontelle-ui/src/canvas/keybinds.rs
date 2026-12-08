@@ -159,6 +159,7 @@ pub const KEYBIND_SECTIONS: &[KeybindSection] = &[
             act(Action::Ghosts),
             act(Action::SmartChords),
             act(Action::ScaleLock),
+            act(Action::FollowPlayhead),
         ],
     },
     KeybindSection {

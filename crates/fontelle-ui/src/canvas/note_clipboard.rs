@@ -15,6 +15,12 @@ use fontelle_types::Tick;
 pub struct NoteClipboard {
     notes: Vec<Note>,
     origin: Option<Tick>,
+    /// How far the earliest note sat from the nearest line of the grid it
+    /// was copied on, signed: what a paste adds back after snapping, so a
+    /// phrase played a little late lands just as late (a user's report,
+    /// 2026-12-07: *"the grid would place the phrase without changing its
+    /// timing"*).
+    lead: Tick,
 }
 
 impl NoteClipboard {
@@ -35,6 +41,18 @@ impl NoteClipboard {
         }
         self.notes = notes;
         self.origin = origin;
+        // A new phrase is not the last one's: whoever knows the grid it came
+        // off says its lead after the put.
+        self.lead = 0;
+    }
+
+    /// The phrase's lead off its grid line — see the field.
+    pub fn lead(&self) -> Tick {
+        self.lead
+    }
+
+    pub fn set_lead(&mut self, lead: Tick) {
+        self.lead = lead;
     }
 
     pub fn notes(&self) -> &[Note] {

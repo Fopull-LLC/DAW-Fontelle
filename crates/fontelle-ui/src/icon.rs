@@ -108,6 +108,9 @@ pub enum Icon {
     ZoomOut,
     ArrowUp,
     ArrowDown,
+    /// The playhead with an arrow running on from it: the roll follows the
+    /// playhead (`RollControl::Follow`).
+    Follow,
     Plus,
     Minus,
     Chevron,
@@ -154,7 +157,7 @@ pub enum Icon {
 }
 
 /// Every icon, for a test that has to check all of them.
-pub const EVERY_ICON: [Icon; 42] = [
+pub const EVERY_ICON: [Icon; 43] = [
     Icon::Play,
     Icon::Stop,
     Icon::Record,
@@ -180,6 +183,7 @@ pub const EVERY_ICON: [Icon; 42] = [
     Icon::ZoomOut,
     Icon::ArrowUp,
     Icon::ArrowDown,
+    Icon::Follow,
     Icon::Plus,
     Icon::Minus,
     Icon::Chevron,
@@ -507,6 +511,11 @@ pub fn shapes(icon: Icon) -> Vec<Shape> {
         Icon::ArrowDown => vec![
             Shape::line(&[(0.50, 0.10), (0.50, 0.74)]),
             Shape::poly(&[(0.24, 0.64), (0.50, 0.94), (0.76, 0.64)]),
+        ],
+        Icon::Follow => vec![
+            Shape::line(&[(0.22, 0.10), (0.22, 0.90)]),
+            Shape::line(&[(0.36, 0.50), (0.76, 0.50)]),
+            Shape::poly(&[(0.62, 0.28), (0.92, 0.50), (0.62, 0.72)]),
         ],
         Icon::Plus => vec![
             Shape::line(&[(0.14, 0.50), (0.86, 0.50)]),

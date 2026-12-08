@@ -49,11 +49,12 @@ pub use fontelle_types::FolderKind;
 /// about it, twelve since a preset's star names its category
 /// (`Favorite::Preset::category`; an older star is matched to a preset by the
 /// session), thirteen since it keeps how the Projects tab is sorted
-/// (`project_order`). Every added field carries
+/// (`project_order`), fourteen since it keeps the roll's two editing
+/// preferences (`deselect_first`, `follow_playhead`). Every added field carries
 /// `#[serde(default)]`, so an older file still reads — the bump is so that an
 /// *older build* handed a newer file says "upgrade Fontelle" rather than
 /// "unknown field `midi_dir`".
-pub const SETTINGS_FORMAT_VERSION: u32 = 13;
+pub const SETTINGS_FORMAT_VERSION: u32 = 14;
 
 /// How many projects the start menu remembers. A menu's worth: past this a
 /// list stops being something you glance at and becomes something you search.
@@ -324,6 +325,15 @@ pub struct Settings {
     /// another key. Off by default: placing is silent on purpose.
     #[serde(default)]
     pub sound_placed_notes: bool,
+    /// A press on empty roll grid with notes selected only lets go of them,
+    /// even with the Draw tool (`docs/arranging-feel-round.md` §7). Off by
+    /// default: today's habit stays unless somebody asks.
+    #[serde(default)]
+    pub deselect_first: bool,
+    /// The roll pages to keep the playhead in sight while the song plays
+    /// (§4). Off by default; the roll's toolbar has the switch too.
+    #[serde(default)]
+    pub follow_playhead: bool,
     /// Tell a running Discord that Fontelle is open (`discord.rs`). Off by
     /// default: what somebody is doing is theirs to broadcast.
     #[serde(default)]
@@ -485,6 +495,8 @@ impl Default for Settings {
             backdrop_scale_percent: fifty(),
             hold_backdrops_while_playing: false,
             sound_placed_notes: false,
+            deselect_first: false,
+            follow_playhead: false,
             discord_status: false,
             discord_song_name: false,
             backdrops_when_unfocused: true,
@@ -936,6 +948,11 @@ pub enum SettingRow {
     HoldBackdrops,
     /// A note sounds when placed or moved to another key. A switch.
     SoundPlacedNotes,
+    /// A press on empty grid with notes selected only deselects. A switch.
+    DeselectFirst,
+    /// The roll follows the playhead while playing. A switch; the roll's
+    /// toolbar chip flips the same setting.
+    FollowPlayhead,
     /// Keep backdrops moving while another window has the focus. A switch.
     BackdropsUnfocused,
     /// Show a Discord status while Fontelle is open. A switch.
@@ -949,6 +966,41 @@ pub enum SettingRow {
     PictureSize(fontelle_ui::theme::BackdropPanel),
     /// Where it sits: one of nine places. A choice.
     PicturePlace(fontelle_ui::theme::BackdropPanel),
+}
+
+impl SettingRow {
+    /// The release this row first appeared in, for the rows added since
+    /// releases began counting them: what the prompt after an update points
+    /// at (`docs/arranging-feel-round.md` §8). `None` for every row older
+    /// than the prompt.
+    ///
+    /// A beta's version, not the release's: a beta tester who already met
+    /// the row is not asked again when the release comes, and somebody
+    /// coming from the release before is still asked (a beta sorts before
+    /// its release and after everything earlier).
+    pub fn since(self) -> Option<&'static str> {
+        match self {
+            Self::DeselectFirst | Self::FollowPlayhead => Some("0.37.0-beta.1"),
+            _ => None,
+        }
+    }
+}
+
+/// The rows of `rows` added after `before` and no later than `now`, in list
+/// order. Nothing when either version cannot be read.
+pub fn rows_added_between(rows: &[SettingRow], before: &str, now: &str) -> Vec<SettingRow> {
+    use crate::updates::Version;
+    let (Some(before), Some(now)) = (Version::parse(before), Version::parse(now)) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .copied()
+        .filter(|row| {
+            row.since()
+                .and_then(Version::parse)
+                .is_some_and(|since| since > before && since <= now)
+        })
+        .collect()
 }
 
 /// The Picture position row's nine places, and the anchor each is.
@@ -973,7 +1025,7 @@ pub const PICTURE_SIZE_RANGE: (f32, f32) = (0.1, 3.0);
 /// and adding one is a variant, a `label`, a `value` and a `nudge`, with
 /// nothing in `fontelle-ui` to change: the window draws names and values and
 /// knows what none of them mean.
-pub const SETTING_ROWS: [SettingRow; 64] = [
+pub const SETTING_ROWS: [SettingRow; 66] = [
     // First: if the studio does not sound right, nothing under it matters.
     SettingRow::Heading("Audio output"),
     SettingRow::AudioBackend,
@@ -1068,6 +1120,8 @@ pub const SETTING_ROWS: [SettingRow; 64] = [
     SettingRow::NewSongRouting,
     SettingRow::Heading("Editing"),
     SettingRow::SoundPlacedNotes,
+    SettingRow::DeselectFirst,
+    SettingRow::FollowPlayhead,
 ];
 
 /// Every row the settings tab shows **for these settings**: the skeleton
@@ -1291,6 +1345,8 @@ impl SettingRow {
             Self::BackdropResolution => "Backdrop resolution",
             Self::HoldBackdrops => "Hold backdrops still while playing",
             Self::SoundPlacedNotes => "Notes sound when placed",
+            Self::DeselectFirst => "Click empty space to deselect",
+            Self::FollowPlayhead => "Roll follows the playhead",
             Self::BackdropsUnfocused => "Keep backdrops moving when not focused",
             Self::DiscordStatus => "Show what I'm doing in Discord",
             Self::DiscordSongName => "Include the song's name",
@@ -1476,6 +1532,13 @@ impl SettingRow {
                 "Off"
             }
             .to_string(),
+            Self::DeselectFirst => if settings.deselect_first { "On" } else { "Off" }.to_string(),
+            Self::FollowPlayhead => if settings.follow_playhead {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_string(),
             Self::SoundPlacedNotes => if settings.sound_placed_notes {
                 "On"
             } else {
@@ -1625,6 +1688,12 @@ impl SettingRow {
             Self::SoundPlacedNotes => {
                 "A note you place in the roll plays once, and again when a drag moves it to another key"
             }
+            Self::DeselectFirst => {
+                "With notes selected, a click on empty grid only deselects them \u{2014} even with the Draw tool"
+            }
+            Self::FollowPlayhead => {
+                "While the song plays, the piano roll scrolls to keep the playhead in sight"
+            }
             Self::BackdropsUnfocused => "Off: only the window you are working in moves",
             // Said under the switch rather than hidden: a build without the
             // Discord application's ID cannot show anything, and a switch
@@ -1702,6 +1771,8 @@ impl SettingRow {
             | Self::BackdropResolution
             | Self::HoldBackdrops
             | Self::SoundPlacedNotes
+            | Self::DeselectFirst
+            | Self::FollowPlayhead
             | Self::BackdropsUnfocused
             | Self::DiscordStatus
             | Self::DiscordSongName
@@ -1809,6 +1880,8 @@ impl SettingRow {
             Self::HoldBackdrops
             | Self::BackdropsUnfocused
             | Self::SoundPlacedNotes
+            | Self::DeselectFirst
+            | Self::FollowPlayhead
             | Self::DiscordStatus
             | Self::DiscordSongName => SettingControlKind::Switch,
             Self::PictureFit(_) | Self::PicturePlace(_) => SettingControlKind::Choice,

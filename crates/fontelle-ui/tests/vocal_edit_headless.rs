@@ -570,6 +570,7 @@ fn shoot(song: &Song, shot: Shot, name: &str) -> Option<(Vec<u8>, Theme, RollLay
                 hover: None,
                 lane_menu: None,
                 tools_panel: None,
+                follow: false,
                 tools: &tools,
                 slice: None,
                 key_style: fontelle_ui::canvas::KeyStyle::Piano,

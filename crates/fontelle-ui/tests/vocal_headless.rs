@@ -269,6 +269,7 @@ fn shoot(
                 hover: None,
                 lane_menu: None,
                 tools_panel: None,
+                follow: false,
                 tools: &tools,
                 slice: None,
                 key_style: fontelle_ui::canvas::KeyStyle::Piano,
