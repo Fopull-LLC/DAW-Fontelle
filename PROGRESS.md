@@ -19,8 +19,8 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
-**2026-12-08 — the arranging-feel round, from a user's report (on main,
-not released; beta first).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.
+**2026-12-08 — the arranging-feel round, from a user's report (released
+as 0.37.0-beta.1 on Ty's word; stable after testing).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.
 
 - **Grid-relative paste.** A copy keeps its first note's signed distance from
   the nearest grid line (`NoteClipboard::lead`). A paste snaps, then adds the
