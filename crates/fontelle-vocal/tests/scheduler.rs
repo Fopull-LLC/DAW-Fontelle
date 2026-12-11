@@ -233,15 +233,19 @@ fn an_edit_sings_only_its_own_phrase_and_a_move_or_undo_sings_nothing() {
     let a = phrase(&fake, 0.0, "a");
     let b = phrase(&fake, 4.0, "b");
     r.want(vec![a.clone(), b.clone()]);
+    // Counted once nothing is left singing: on two workers a final can land
+    // while its own preview is still being sung (seen on the macOS runner).
     settle(&mut r, |r| {
-        r.state(&a) == PhraseState::Final && r.state(&b) == PhraseState::Final
+        r.state(&a) == PhraseState::Final && r.state(&b) == PhraseState::Final && !r.busy()
     });
     assert_eq!(fake.log().len(), 4);
 
     // b's word retyped.
     let edited = phrase(&fake, 4.0, "bee");
     r.want(vec![a.clone(), edited.clone()]);
-    settle(&mut r, |r| r.state(&edited) == PhraseState::Final);
+    settle(&mut r, |r| {
+        r.state(&edited) == PhraseState::Final && !r.busy()
+    });
     assert_eq!(
         fake.log().len(),
         6,
