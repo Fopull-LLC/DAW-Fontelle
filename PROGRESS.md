@@ -29,12 +29,28 @@ tracks to audio."*
   (`canvas::RENDER_SELECTED_ROWS`) right under *Render to audio*, at
   `ROW_RENDER_SELECTED`; `choose_menu` answers it and moves every entry under
   it back by one, so Rename, Mute and the rest keep doing what they did. One
-  row alone never shows it. With a time selection it asks *Time selection* /
-  *Whole tracks* (`MenuTarget::RenderSelectedChoice`), as one row's render
-  does.
-- **Each selected row gets its own render**, on its own `<name> (rendered)`
-  row under it, exactly as one row's does. My reading of "render selected
-  tracks": not a mix of them into one clip.
+  row alone never shows it. It always opens a choice
+  (`MenuTarget::RenderSelectedChoice`, rows read by
+  `render_selected_choice`): *Each onto its own lane* or *Mixed onto one
+  lane* (`canvas::RENDER_EACH_ROW` / `RENDER_MIXED_ROWS`). With a time
+  selection the two are greyed headings, each over *Time selection* / *Whole
+  tracks*, so either way can take the stretch or the whole tracks, as one
+  row's render can. Ty asked for that check before stable: *"does it still
+  let you chose by time selection or whole tracks when rendering to audio
+  with multi select rendering multiple tracks to one like it does when you
+  want to do a single one?"*
+- **Each onto its own lane:** every selected row gets its own render, on its
+  own `<name> (rendered)` row under it, exactly as one row's does.
+- **Mixed onto one lane:** the rows play together into one take
+  (`fontelle_sequencer::compile_lanes`: each row's `CompileScope::Lane`
+  compile, merged and sorted; one graph, so a channel on two of the rows is
+  one instrument playing both). One new row under the lowest selected,
+  named `A + B (rendered)`, or `A + 2 more (rendered)` past two. Whole tracks
+  run to the last clip on any of the rows. `prepare_render_lane` is now
+  `prepare_render_rows` with one row; `Session::render_lanes_mixed` and
+  `StudioHost::render_lanes_mixed` are the two doors. Automation of one
+  target on two of the rows is both rows' events together; the song's rules
+  for that (`automation_at`) are not applied.
 - **One job at a time.** `StudioHost::render_lanes` queues the rows by
   `LaneId` (`RowQueue`), since every render adds a row and moves the indices
   under it, and `poll_job` starts the next as each finishes. The bar says
@@ -45,9 +61,11 @@ tracks to audio."*
 - The window lets go of the row selection when the render starts: the rows
   it named move as the renders land.
 - Tests: `fontelle-app` `render_lanes.rs` and
-  `render_selected_rows_window.rs`. Written first; they could only fail by
-  not compiling, so afterwards the queue's chaining and the menu entry were
-  each switched off, and the window-door test and both menu tests failed.
+  `render_selected_rows_window.rs`, `fontelle-sequencer` `lane_scope.rs`
+  (the last two tests). Written first; they could only fail by not
+  compiling, so afterwards the queue's chaining, the menu entry, the merge
+  in `compile_lanes` and the choice's mixed rows were each switched off,
+  and the tests on each failed.
 
 **2026-12-08 — the arranging-feel round, from a user's report (released
 as 0.37.0-beta.1 on Ty's word, and in 0.37.0 after his test of it).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.

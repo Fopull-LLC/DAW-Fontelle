@@ -188,3 +188,96 @@ fn through_the_window_the_rows_render_one_after_another_and_finish_once() {
     assert_eq!(after[4], "Lane 3 (rendered)");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------------ mixed onto one lane (2026-12-11)
+//
+// Ty, 2026-12-11: *"does it still let you chose by time selection or whole
+// tracks when rendering to audio with multi select rendering multiple tracks
+// to one like it does when you want to do a single one?"* The other way to
+// render a selection: every selected row played together into one take, on
+// one new row under the lowest of them.
+
+#[test]
+fn mixed_the_rows_become_one_take_on_one_row_under_the_lowest() {
+    let dir = scratch("mixed");
+    let mut session = a_saved_session(&dir);
+    let rows = session.lanes().len();
+
+    session.render_lanes_mixed(&[0, 2], None).expect("renders");
+
+    let after = names(&session);
+    assert_eq!(after.len(), rows + 1, "{after:?}");
+    assert_eq!(after[2], "Lane 3");
+    assert_eq!(after[3], "Lane 1 + Lane 3 (rendered)", "{after:?}");
+    let made = takes(&session);
+    assert_eq!(made.len(), 1, "{after:?}");
+    assert_eq!(made[0].lane, 3);
+    assert_eq!(made[0].start, 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mixed_with_a_time_selection_the_take_is_that_stretch() {
+    let dir = scratch("mixed-span");
+    let mut session = a_saved_session(&dir);
+    session
+        .render_lanes_mixed(&[0, 2], Some((PPQN * 4, PPQN * 8)))
+        .expect("renders");
+    let made = takes(&session);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].start, PPQN * 4, "the take landed at the wrong bar");
+    assert!(made[0].length < PPQN * 8, "got {}", made[0].length);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mixed_an_empty_row_in_the_selection_costs_nothing_and_three_rows_are_named_short() {
+    let dir = scratch("mixed-gap");
+    let mut session = a_saved_session(&dir);
+    session
+        .render_lanes_mixed(&[0, 1, 2], None)
+        .expect("renders");
+    assert_eq!(takes(&session).len(), 1);
+    assert_eq!(names(&session)[3], "Lane 1 + 2 more (rendered)");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mixed_with_nothing_on_any_row_says_so() {
+    let dir = scratch("mixed-nothing");
+    let mut session = a_saved_session(&dir);
+    let error = session
+        .render_lanes_mixed(&[1, 3], None)
+        .expect_err("must refuse");
+    assert!(error.contains("nothing"), "got {error:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn mixed_through_the_window_it_is_one_job_that_finishes_once() {
+    let dir = scratch("mixed-window");
+    let mut session = a_saved_session(&dir);
+    let rows = session.lanes().len();
+    StudioHost::render_lanes_mixed(&mut session, &[0, 2], None).expect("it starts");
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut finished = 0;
+    loop {
+        match StudioHost::poll_job(&mut session) {
+            JobPoll::Idle => panic!("the job vanished without finishing"),
+            JobPoll::Running(_) => {}
+            JobPoll::Finished(result) => {
+                finished += 1;
+                result.expect("the render succeeds");
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the job never finished");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(finished, 1);
+    assert_eq!(StudioHost::poll_job(&mut session), JobPoll::Idle);
+    let after = names(&session);
+    assert_eq!(after.len(), rows + 1, "{after:?}");
+    assert_eq!(after[3], "Lane 1 + Lane 3 (rendered)");
+    std::fs::remove_dir_all(&dir).ok();
+}

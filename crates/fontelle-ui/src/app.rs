@@ -22821,11 +22821,30 @@ impl WindowApp {
                 MenuEntry::new("Time selection"),
                 MenuEntry::new("Whole track"),
             ],
-            MenuTarget::RenderSelectedChoice(_) => vec![
-                MenuEntry::disabled("Render the selected lanes"),
-                MenuEntry::new("Time selection"),
-                MenuEntry::new("Whole tracks"),
-            ],
+            // Each lane onto its own, or all of them mixed onto one; with a
+            // time selection, for either, that stretch or the whole tracks
+            // (Ty: *"does it still let you chose by time selection or whole
+            // tracks ... rendering multiple tracks to one"*). See
+            // `render_selected_choice` for what each row does.
+            MenuTarget::RenderSelectedChoice(_) => {
+                use crate::canvas::{RENDER_EACH_ROW, RENDER_MIXED_ROWS};
+                if self.time_selection().is_some() {
+                    vec![
+                        MenuEntry::disabled(RENDER_EACH_ROW),
+                        MenuEntry::new("Time selection"),
+                        MenuEntry::new("Whole tracks"),
+                        MenuEntry::disabled(RENDER_MIXED_ROWS),
+                        MenuEntry::new("Time selection"),
+                        MenuEntry::new("Whole tracks"),
+                    ]
+                } else {
+                    vec![
+                        MenuEntry::disabled("Render the selected lanes"),
+                        MenuEntry::new(RENDER_EACH_ROW),
+                        MenuEntry::new(RENDER_MIXED_ROWS),
+                    ]
+                }
+            }
             MenuTarget::Export => crate::canvas::export_menu_entries(self.loop_range.is_some()),
             // Both instrument menus are one list — see
             // `canvas::instrument_menu_rows`. This one is not changing
@@ -24786,18 +24805,15 @@ impl WindowApp {
                 };
                 self.render_lane(lane, span);
             }
-            // Entry 1 is the selection, entry 2 every row whole.
             (MenuTarget::RenderSelectedChoice(lane), index) => {
                 let lanes = self.lanes_with(*lane);
-                let span = match index {
-                    1 => self
-                        .options
-                        .document
-                        .as_ref()
-                        .and_then(|doc| doc.loop_range()),
-                    _ => None,
-                };
-                self.render_rows(lanes, span);
+                if let Some((mixed, span)) = self.render_selected_choice(index) {
+                    if mixed {
+                        self.render_rows_mixed(lanes, span);
+                    } else {
+                        self.render_rows(lanes, span);
+                    }
+                }
             }
 
             // Entry 0 is the greyed heading, so the kinds start at 1 and line
@@ -28755,22 +28771,44 @@ impl WindowApp {
         self.tree.invalidate(TIMELINE);
     }
 
-    /// The row menu's *Render selected lanes to audio*: asks *time selection
-    /// or whole tracks* when there is a time selection, as one row's render
-    /// does, and otherwise starts at once.
+    /// The row menu's *Render selected lanes to audio*: asks how — each lane
+    /// onto its own, or all of them mixed onto one, and with a time
+    /// selection, that stretch or the whole tracks, as one row's render asks.
     fn render_selected_rows(&mut self, lane: usize) {
-        let selection = self
-            .options
+        let (x, y) = self.cursor;
+        let bounds = self.layout.window;
+        self.open_menu(MenuTarget::RenderSelectedChoice(lane), x, y, bounds);
+    }
+
+    /// The document's time selection, which the render menus offer.
+    fn time_selection(&self) -> Option<(fontelle_types::Tick, fontelle_types::Tick)> {
+        self.options
             .document
             .as_ref()
-            .and_then(|doc| doc.loop_range());
-        match selection {
-            Some(_) => {
-                let (x, y) = self.cursor;
-                let bounds = self.layout.window;
-                self.open_menu(MenuTarget::RenderSelectedChoice(lane), x, y, bounds);
-            }
-            None => self.render_rows(self.lanes_with(lane), None),
+            .and_then(|doc| doc.loop_range())
+    }
+
+    /// What row `index` of the *Render selected lanes* choice asks for:
+    /// whether mixed onto one lane, and the stretch (`None` is the whole
+    /// tracks). `None` for a heading. The rows are the ones the menu builds
+    /// for `MenuTarget::RenderSelectedChoice`.
+    fn render_selected_choice(
+        &self,
+        index: usize,
+    ) -> Option<(bool, Option<(fontelle_types::Tick, fontelle_types::Tick)>)> {
+        match self.time_selection() {
+            Some(span) => match index {
+                1 => Some((false, Some(span))),
+                2 => Some((false, None)),
+                4 => Some((true, Some(span))),
+                5 => Some((true, None)),
+                _ => None,
+            },
+            None => match index {
+                1 => Some((false, None)),
+                2 => Some((true, None)),
+                _ => None,
+            },
         }
     }
 
@@ -28787,6 +28825,26 @@ impl WindowApp {
             return;
         };
         match doc.render_lanes(&lanes, span) {
+            Ok(message) => self.status = message,
+            Err(e) => self.status = e,
+        }
+        self.lane_set.clear();
+        self.lane_made();
+        self.tree.invalidate(TIMELINE);
+    }
+
+    /// Bounces `lanes` played together into one take, on one new row under
+    /// the lowest of them. The selection is let go, as `render_rows` lets it
+    /// go: the new row moves the ones below it.
+    fn render_rows_mixed(
+        &mut self,
+        lanes: Vec<usize>,
+        span: Option<(fontelle_types::Tick, fontelle_types::Tick)>,
+    ) {
+        let Some(doc) = &mut self.options.document else {
+            return;
+        };
+        match doc.render_lanes_mixed(&lanes, span) {
             Ok(message) => self.status = message,
             Err(e) => self.status = e,
         }

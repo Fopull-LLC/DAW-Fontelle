@@ -157,8 +157,8 @@ pub use menu::{
     name_prompt_entries, thumbnail_points,
 };
 pub use menu::{
-    KnobMenuRow, RENDER_SELECTED_ROWS, VocalTrackChoice, knob_menu, vocal_track_menu_choice,
-    vocal_track_menu_entries,
+    KnobMenuRow, RENDER_EACH_ROW, RENDER_MIXED_ROWS, RENDER_SELECTED_ROWS, VocalTrackChoice,
+    knob_menu, vocal_track_menu_choice, vocal_track_menu_entries,
 };
 pub use overlays::{
     ConfirmLayout, JobCardLayout, SAVE_PROMPT_DISCARD, SAVE_PROMPT_SAVE, SAVED_FLASH_SECONDS,

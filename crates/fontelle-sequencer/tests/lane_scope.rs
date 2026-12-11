@@ -248,3 +248,90 @@ fn rendering_a_row_is_not_silenced_by_another_rows_solo() {
     );
     assert_eq!(keys(&timeline), vec![72]);
 }
+
+// ---------------------------------- several rows mixed together (2026-12-11)
+//
+// Ty, 2026-12-11, of rendering a multi-selection: *"rendering multiple tracks
+// to one"*. Several rows compiled as one timeline: each row exactly as its
+// own scope gives it, and nothing from a row left out of the set.
+
+fn several(project: &Project, nodes: &HashMap<ChannelId, NodeId>, lanes: &[LaneId]) -> Vec<u8> {
+    keys(&fontelle_sequencer::compile_lanes(
+        project,
+        &NodeMaps {
+            channels: nodes,
+            ..Default::default()
+        },
+        lanes,
+    ))
+}
+
+#[test]
+fn several_rows_compile_together_and_a_row_left_out_stays_out() {
+    let (mut project, lanes, _channels, mut nodes) = two_rows();
+    // A third row on a channel of its own, which the set leaves out.
+    let mut add = AddChannel::new("Ch 2".to_string(), None);
+    add.apply(&mut project).expect("adds");
+    let channel = add.channel().expect("made");
+    let third = a_lane(&mut project, "Lane 2", 2);
+    let mut notes = Arena::default();
+    notes.insert(a_note(0, 84));
+    AddClip::new(Clip {
+        name: None,
+        lane: third,
+        start: 0,
+        length: PPQN * 4,
+        source: ClipSource::Notes(NoteData {
+            channel,
+            notes,
+            vocal: None,
+        }),
+        prefab_link: None,
+        color: None,
+        muted: false,
+        loop_length: None,
+    })
+    .apply(&mut project)
+    .expect("adds");
+    let mut ids: Arena<NodeId, ()> = Arena::default();
+    for _ in 0..8 {
+        ids.insert(());
+    }
+    nodes.insert(channel, ids.insert(()));
+
+    assert_eq!(
+        several(&project, &nodes, &[lanes[0], lanes[1]]),
+        vec![60, 72]
+    );
+    assert_eq!(several(&project, &nodes, &[lanes[1], third]), vec![72, 84]);
+    assert_eq!(several(&project, &nodes, &[lanes[0]]), vec![60]);
+}
+
+#[test]
+fn several_rows_together_are_in_one_order_by_time() {
+    // The audio thread walks the list forwards and never sorts.
+    let (mut project, lanes, _channels, nodes) = two_rows();
+    // A later note on the first row, so the rows' events interleave.
+    let clip = project
+        .clips
+        .iter()
+        .find(|(_, c)| c.lane == lanes[0])
+        .map(|(id, _)| id)
+        .expect("a clip on the first row");
+    if let ClipSource::Notes(data) = &mut project.clips[clip].source {
+        data.notes.insert(a_note(PPQN * 2, 61));
+    }
+    let timeline = fontelle_sequencer::compile_lanes(
+        &project,
+        &NodeMaps {
+            channels: &nodes,
+            ..Default::default()
+        },
+        &[lanes[1], lanes[0]],
+    );
+    let samples: Vec<_> = timeline.events.iter().map(|e| e.sample).collect();
+    let mut sorted = samples.clone();
+    sorted.sort_unstable();
+    assert_eq!(samples, sorted);
+    assert_eq!(keys(&timeline), vec![60, 61, 72]);
+}

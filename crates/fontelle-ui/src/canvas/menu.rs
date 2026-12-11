@@ -1015,6 +1015,14 @@ pub enum VocalTrackChoice {
 /// right now ... render selected tracks to audio."* "Lanes", because every
 /// other entry on that menu calls them lanes.
 pub const RENDER_SELECTED_ROWS: &str = "Render selected lanes to audio";
+/// The choice *Render selected lanes to audio* opens: every selected lane
+/// onto a lane of its own under it, or all of them played together onto one
+/// (Ty, 2026-12-11: *"rendering multiple tracks to one"*). With a time
+/// selection each is a greyed heading over *Time selection* and *Whole
+/// tracks*; without one they are the two answers.
+pub const RENDER_EACH_ROW: &str = "Each onto its own lane";
+/// See [`RENDER_EACH_ROW`].
+pub const RENDER_MIXED_ROWS: &str = "Mixed onto one lane";
 
 /// A vocal track's own rows on its rack menu, after the rack's own: the
 /// song files in and out (`docs/vocal-plan.md` §3, *Writing*), and freeze

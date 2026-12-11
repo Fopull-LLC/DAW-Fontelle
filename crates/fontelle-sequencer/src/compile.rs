@@ -142,6 +142,34 @@ pub fn compile_scoped(
     )
 }
 
+/// Several **rows** of the arrangement as one timeline: each row exactly as
+/// [`CompileScope::Lane`] gives it, together, and nothing from a row left out
+/// of `lanes`.
+///
+/// What rendering a multi-selection *mixed onto one lane* compiles (Ty,
+/// 2026-12-11: *"rendering multiple tracks to one"*). One graph plays the
+/// lot, so a channel with notes on two of the rows is one instrument playing
+/// both, as it is in the song. Each row's audio crossfades are its own and
+/// are measured in its own compile. An empty `lanes` is an empty timeline.
+pub fn compile_lanes(
+    project: &Project,
+    nodes: &NodeMaps,
+    lanes: &[fontelle_types::LaneId],
+) -> CompiledTimeline {
+    let mut rows = lanes
+        .iter()
+        .map(|lane| compile_with(project, nodes, CompileScope::Lane(*lane)));
+    let Some(mut out) = rows.next() else {
+        return CompiledTimeline::default();
+    };
+    for row in rows {
+        out.events.extend(row.events);
+        out.audio.extend(row.audio);
+    }
+    sort_events(&mut out.events);
+    out
+}
+
 /// [`compile_scoped`], knowing every node the document might reach — audio
 /// clips included.
 pub fn compile_with(

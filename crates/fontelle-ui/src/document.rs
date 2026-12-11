@@ -1744,6 +1744,20 @@ pub trait StudioHost: DocumentHost {
             _ => Err("this studio cannot render several rows".to_string()),
         }
     }
+    /// Bounces **every row in `indices` played together** into one take, on
+    /// one new row under the lowest of them — *Render selected lanes to
+    /// audio*, mixed onto one lane. Answers when it has started, as
+    /// [`render_lane`](Self::render_lane) does.
+    fn render_lanes_mixed(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<String, String> {
+        match indices {
+            [one] => self.render_lane(*one, span),
+            _ => Err("this studio cannot render several rows".to_string()),
+        }
+    }
     /// Bounces **one clip** to audio, onto a row of its own under the clip's
     /// — the clip's name menu's "Render to audio". Answers when it has
     /// started, as [`render_lane`](Self::render_lane) does.

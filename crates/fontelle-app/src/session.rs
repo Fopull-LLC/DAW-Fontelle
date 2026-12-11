@@ -5407,6 +5407,24 @@ impl Session {
         self.finish_bounce(then, &path, clipped?)
     }
 
+    /// Bounces **every row in `indices` played together** into one take, on
+    /// one new row under the lowest of them, named after the rows it mixes.
+    ///
+    /// Ty, 2026-12-11: *"rendering multiple tracks to one"*. The other way to
+    /// render a multi-selection; [`render_lanes`](Self::render_lanes) is each
+    /// row onto its own. `span` is the stretch, as for one row.
+    pub fn render_lanes_mixed(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<String, String> {
+        let (bounce, then) = self.prepare_render_rows(indices, span)?;
+        let path = bounce.path.clone();
+        let clipped = bounce.run(&mut |_| {});
+        self.end_render();
+        self.finish_bounce(then, &path, clipped?)
+    }
+
     /// Bounces **every row in `indices`**, each onto a row of its own under
     /// it, as [`render_lane`](Self::render_lane) does one.
     ///
@@ -5595,25 +5613,60 @@ impl Session {
         index: usize,
         span: Option<(Tick, Tick)>,
     ) -> Result<(Bounce, AfterBounce), String> {
+        self.prepare_render_rows(&[index], span)
+    }
+
+    /// One bounce of every row in `indices` played together, onto one new
+    /// row under the lowest of them. One row is [`render_lane`]'s render
+    /// exactly; several are *Render selected lanes to audio* mixed onto one
+    /// lane (Ty, 2026-12-11: *"rendering multiple tracks to one"*), named
+    /// after the rows they are a mix of.
+    ///
+    /// [`render_lane`]: Self::render_lane
+    fn prepare_render_rows(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<(Bounce, AfterBounce), String> {
         let bundle = self
             .bundle
             .clone()
             .ok_or_else(|| "save this project first — a render goes inside it".to_string())?;
-        let lane = self
-            .lane_ids()
-            .get(index)
-            .copied()
-            .ok_or("that row is not there")?;
-        let name = self
-            .project
-            .lanes
-            .get(lane)
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| "Lane".to_string());
+        let ids = self.lane_ids();
+        let mut indices: Vec<usize> = indices.to_vec();
+        indices.sort_unstable();
+        indices.dedup();
+        let lanes: Vec<LaneId> = indices
+            .iter()
+            .map(|i| ids.get(*i).copied().ok_or("that row is not there"))
+            .collect::<Result<_, _>>()?;
+        let Some(&index) = indices.last() else {
+            return Err("that row is not there".to_string());
+        };
+        let lane_name = |lane: LaneId| {
+            self.project
+                .lanes
+                .get(lane)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "Lane".to_string())
+        };
+        // A mix is named after what is in it: two rows by both names, more
+        // by the first and how many more, so the name stays readable.
+        let name = match lanes.as_slice() {
+            [one] => lane_name(*one),
+            [first, second] => format!("{} + {}", lane_name(*first), lane_name(*second)),
+            [first, rest @ ..] => format!("{} + {} more", lane_name(*first), rest.len()),
+            [] => unreachable!("checked above"),
+        };
+        let nothing = if lanes.len() > 1 {
+            "there is nothing on those rows to render"
+        } else {
+            "there is nothing on that row to render"
+        };
 
         // What to bounce: the selection when there is one, and otherwise
-        // everything on the row from the start of the song to the end of its
-        // last clip.
+        // everything on the rows from the start of the song to the end of
+        // their last clip.
         // **The tail is for a whole-row bounce only.** Asking for a stretch
         // means that stretch: a range render that ran two bars past its own
         // end would not line up with the selection it came from. A whole-row
@@ -5627,7 +5680,7 @@ impl Session {
                     .project
                     .clips
                     .values()
-                    .filter(|clip| clip.lane == lane && !clip.muted)
+                    .filter(|clip| lanes.contains(&clip.lane) && !clip.muted)
                     .map(|clip| clip.start + clip.length)
                     .max()
                     .unwrap_or(0);
@@ -5635,7 +5688,7 @@ impl Session {
             }
         };
         if to_tick <= from_tick {
-            return Err("there is nothing on that row to render".to_string());
+            return Err(nothing.to_string());
         }
 
         // The rows there were, so the one the import makes can be picked out
@@ -5647,21 +5700,25 @@ impl Session {
             ..self.options
         };
         let realised = self.realise_for_render(options)?;
-        let timeline = fontelle_sequencer::compile_with(
-            &self.project,
-            &fontelle_sequencer::NodeMaps {
-                channels: &realised.channel_nodes,
-                params: &realised.param_nodes,
-                audio: &realised.audio_nodes,
-            },
-            fontelle_sequencer::CompileScope::Lane(lane),
-        );
-        // Only the vocal tracks with clips on this row sing in it.
+        let nodes = fontelle_sequencer::NodeMaps {
+            channels: &realised.channel_nodes,
+            params: &realised.param_nodes,
+            audio: &realised.audio_nodes,
+        };
+        let timeline = match lanes.as_slice() {
+            [lane] => fontelle_sequencer::compile_with(
+                &self.project,
+                &nodes,
+                fontelle_sequencer::CompileScope::Lane(*lane),
+            ),
+            several => fontelle_sequencer::compile_lanes(&self.project, &nodes, several),
+        };
+        // Only the vocal tracks with clips on these rows sing in it.
         let on_row: Vec<ChannelId> = self
             .project
             .clips
             .values()
-            .filter(|c| c.lane == lane)
+            .filter(|c| lanes.contains(&c.lane))
             .filter_map(|c| match &c.source {
                 ClipSource::Notes(data) => Some(data.channel),
                 _ => None,
@@ -12624,6 +12681,14 @@ impl StudioHost for Session {
                 rows_said(queue.rendered, &queue.skipped)
             }
         }
+    }
+
+    fn render_lanes_mixed(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<String, String> {
+        self.start_bounce(|s| s.prepare_render_rows(indices, span), "Rendering")
     }
 
     fn render_clip(&mut self, clip: ClipId) -> Result<String, String> {
