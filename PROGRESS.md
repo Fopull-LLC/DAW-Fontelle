@@ -19,8 +19,8 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
-**2026-12-11 — render the selected lanes, from Ty's test of the beta (not
-released).** Ty: *"right clicking a track while multi selecting a new option
+**2026-12-11 — render the selected lanes, from Ty's test of the beta
+(released in 0.37.0).** Ty: *"right clicking a track while multi selecting a new option
 [should] appear instead of just rendering one track to audio like right now
 which is all it allows, we should add a new option like render selected
 tracks to audio."*
@@ -50,7 +50,7 @@ tracks to audio."*
   each switched off, and the window-door test and both menu tests failed.
 
 **2026-12-08 — the arranging-feel round, from a user's report (released
-as 0.37.0-beta.1 on Ty's word; stable after testing).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.
+as 0.37.0-beta.1 on Ty's word, and in 0.37.0 after his test of it).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.
 
 - **Grid-relative paste.** A copy keeps its first note's signed distance from
   the nearest grid line (`NoteClipboard::lead`). A paste snaps, then adds the
