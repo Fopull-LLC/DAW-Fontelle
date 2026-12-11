@@ -299,6 +299,58 @@ struct RunningJob {
     masters: Vec<MasterInsert>,
 }
 
+/// The rows a **Render selected lanes to audio** has still to bounce, run one
+/// job at a time through [`Session::poll_job`].
+///
+/// Ty, 2026-12-11: *"right clicking a track while multi selecting a new
+/// option [should] appear instead of just rendering one track to audio like
+/// right now ... render selected tracks to audio."* Kept by [`LaneId`], not
+/// by index: every render puts a new row under its own, which moves the
+/// indices of every row below it.
+struct RowQueue {
+    /// Still to start, top first.
+    lanes: std::collections::VecDeque<LaneId>,
+    span: Option<(Tick, Tick)>,
+    /// How many there were, for the bar's "2 of 3".
+    total: usize,
+    /// The name of the row whose job is running, for a skip's line.
+    current: String,
+    rendered: usize,
+    /// Rows that did not render, by name, with why.
+    skipped: Vec<(String, String)>,
+}
+
+/// What a render of several rows says when it is done — or, when none of them
+/// rendered, why.
+fn rows_said(rendered: usize, skipped: &[(String, String)]) -> Result<String, String> {
+    if rendered == 0 {
+        return Err(skipped
+            .iter()
+            .map(|(_, why)| why.clone())
+            .find(|why| !why.contains("nothing"))
+            .unwrap_or_else(|| "there is nothing on those rows to render".to_string()));
+    }
+    let mut said = if rendered == 1 {
+        "Rendered 1 row to audio".to_string()
+    } else {
+        format!("Rendered {rendered} rows to audio")
+    };
+    if !skipped.is_empty() {
+        let list: Vec<String> = skipped
+            .iter()
+            .map(|(name, why)| {
+                if why.contains("nothing") {
+                    format!("{name} (nothing on it)")
+                } else {
+                    format!("{name} ({why})")
+                }
+            })
+            .collect();
+        said.push_str(&format!(" \u{2014} skipped {}", list.join(", ")));
+    }
+    Ok(said)
+}
+
 /// `<stem>.wav` in `renders`, or `<stem> 2.wav` and so on when that is taken.
 ///
 /// Bouncing twice to compare them is the ordinary thing to do, and a render
@@ -646,6 +698,8 @@ pub struct Session {
     /// The bounce running beside the window, if one is — see
     /// [`Session::poll_job`].
     job: Option<RunningJob>,
+    /// The rows a render of a selection has still to do, while one runs.
+    row_queue: Option<RowQueue>,
     /// **Analyze Musically**'s job (`docs/analyze-musically-plan.md`
     /// §3.10): its own slot, so an analysis never waits on a bounce or holds
     /// one up.
@@ -1923,6 +1977,7 @@ impl Session {
             end_card: None,
             session_notices: Vec::new(),
             job: None,
+            row_queue: None,
             analysis: None,
             analysis_keys: HashMap::new(),
             study_player: fontelle_engine::StudyPlayer::new(),
@@ -5352,6 +5407,96 @@ impl Session {
         self.finish_bounce(then, &path, clipped?)
     }
 
+    /// Bounces **every row in `indices`**, each onto a row of its own under
+    /// it, as [`render_lane`](Self::render_lane) does one.
+    ///
+    /// Ty, 2026-12-11: *"right clicking a track while multi selecting a new
+    /// option [should] appear instead of just rendering one track to audio
+    /// like right now ... render selected tracks to audio."* A row with
+    /// nothing on it is skipped and named in what comes back rather than
+    /// costing the others their render; with nothing rendered at all, it is
+    /// the reason.
+    pub fn render_lanes(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<String, String> {
+        let lanes = self.lanes_at(indices)?;
+        let (mut rendered, mut skipped) = (0, Vec::new());
+        for lane in lanes {
+            let name = self.lane_name(lane);
+            let Some(index) = self.lane_ids().iter().position(|l| *l == lane) else {
+                continue;
+            };
+            let outcome = self
+                .prepare_render_lane(index, span)
+                .and_then(|(bounce, then)| {
+                    let path = bounce.path.clone();
+                    let clipped = bounce.run(&mut |_| {});
+                    self.end_render();
+                    self.finish_bounce(then, &path, clipped?)
+                });
+            match outcome {
+                Ok(_) => rendered += 1,
+                Err(why) => skipped.push((name, why)),
+            }
+        }
+        rows_said(rendered, &skipped)
+    }
+
+    /// The rows at `indices`, top first, each once.
+    fn lanes_at(&self, indices: &[usize]) -> Result<Vec<LaneId>, String> {
+        let ids = self.lane_ids();
+        let mut chosen: Vec<usize> = indices.iter().copied().filter(|i| *i < ids.len()).collect();
+        chosen.sort_unstable();
+        chosen.dedup();
+        if chosen.is_empty() {
+            return Err("those rows are not there".to_string());
+        }
+        Ok(chosen.into_iter().map(|i| ids[i]).collect())
+    }
+
+    /// A row's name, as its header shows it.
+    fn lane_name(&self, lane: LaneId) -> String {
+        self.project
+            .lanes
+            .get(lane)
+            .map_or_else(|| "Lane".to_string(), |l| l.name.clone())
+    }
+
+    /// Starts the next row of a selection's render, skipping (and keeping
+    /// why) any that cannot start. `None` once there is nothing left to start.
+    fn start_next_row(&mut self) -> Option<String> {
+        loop {
+            let queue = self.row_queue.as_mut()?;
+            let lane = queue.lanes.pop_front()?;
+            let (span, total, n) = (queue.span, queue.total, queue.total - queue.lanes.len());
+            let name = self.lane_name(lane);
+            let started = match self.lane_ids().iter().position(|l| *l == lane) {
+                Some(index) => {
+                    self.start_bounce(|s| s.prepare_render_lane(index, span), "Rendering")
+                }
+                None => Err("it was deleted".to_string()),
+            };
+            match started {
+                Ok(label) => {
+                    if let Some(job) = &mut self.job {
+                        job.label = format!("{} ({n} of {total})", job.label);
+                    }
+                    if let Some(queue) = &mut self.row_queue {
+                        queue.current = name;
+                    }
+                    return Some(label);
+                }
+                Err(why) => {
+                    if let Some(queue) = &mut self.row_queue {
+                        queue.skipped.push((name, why));
+                    }
+                }
+            }
+        }
+    }
+
     /// The half of [`render_clip`](Self::render_clip) that needs the session.
     fn prepare_render_clip(&mut self, id: ClipId) -> Result<(Bounce, AfterBounce), String> {
         let bundle = self
@@ -6116,6 +6261,22 @@ impl Session {
         if result.is_ok() {
             self.reached(crate::install_ping::Milestone::AudioExported);
             self.used(crate::install_ping::Feature::Export);
+        }
+        // One row of a selection's render: count it, start the next, and say
+        // it is finished only once, when the last one is.
+        if let Some(queue) = &mut self.row_queue {
+            match result {
+                Ok(_) => queue.rendered += 1,
+                Err(why) => {
+                    let name = std::mem::take(&mut queue.current);
+                    queue.skipped.push((name, why));
+                }
+            }
+            if self.start_next_row().is_some() {
+                return self.poll_job();
+            }
+            let queue = self.row_queue.take().expect("checked above");
+            return JobPoll::Finished(rows_said(queue.rendered, &queue.skipped));
         }
         JobPoll::Finished(result)
     }
@@ -12436,6 +12597,33 @@ impl StudioHost for Session {
 
     fn render_lane(&mut self, index: usize, span: Option<(Tick, Tick)>) -> Result<String, String> {
         self.start_bounce(|s| s.prepare_render_lane(index, span), "Rendering")
+    }
+
+    fn render_lanes(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<String, String> {
+        if self.job.is_some() {
+            return Err("a render is already running \u{2014} wait for it to finish".to_string());
+        }
+        let lanes = self.lanes_at(indices)?;
+        self.row_queue = Some(RowQueue {
+            total: lanes.len(),
+            lanes: lanes.into(),
+            span,
+            current: String::new(),
+            rendered: 0,
+            skipped: Vec::new(),
+        });
+        match self.start_next_row() {
+            Some(label) => Ok(label),
+            // Not one of them could start: say why, and leave nothing queued.
+            None => {
+                let queue = self.row_queue.take().expect("set above");
+                rows_said(queue.rendered, &queue.skipped)
+            }
+        }
     }
 
     fn render_clip(&mut self, clip: ClipId) -> Result<String, String> {

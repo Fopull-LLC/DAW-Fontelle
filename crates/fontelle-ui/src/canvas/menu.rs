@@ -1007,6 +1007,15 @@ pub enum VocalTrackChoice {
     RenderSelection,
 }
 
+/// The row menu's extra entry while several rows are selected: each selected
+/// row bounced onto a row of its own, as *Render to audio* does one.
+///
+/// Ty, 2026-12-11: *"right clicking a track while multi selecting a new
+/// option [should] appear instead of just rendering one track to audio like
+/// right now ... render selected tracks to audio."* "Lanes", because every
+/// other entry on that menu calls them lanes.
+pub const RENDER_SELECTED_ROWS: &str = "Render selected lanes to audio";
+
 /// A vocal track's own rows on its rack menu, after the rack's own: the
 /// song files in and out (`docs/vocal-plan.md` §3, *Writing*), and freeze
 /// and render (*Hearing*). A frozen track's part is not sung, so there is

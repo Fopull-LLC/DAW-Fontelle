@@ -19,6 +19,36 @@ codebase that cost real time to rediscover.
 
 ## Where things stand (maintained; the entries below are history)
 
+**2026-12-11 — render the selected lanes, from Ty's test of the beta (not
+released).** Ty: *"right clicking a track while multi selecting a new option
+[should] appear instead of just rendering one track to audio like right now
+which is all it allows, we should add a new option like render selected
+tracks to audio."*
+
+- **The row menu of a multi-selection** has *Render selected lanes to audio*
+  (`canvas::RENDER_SELECTED_ROWS`) right under *Render to audio*, at
+  `ROW_RENDER_SELECTED`; `choose_menu` answers it and moves every entry under
+  it back by one, so Rename, Mute and the rest keep doing what they did. One
+  row alone never shows it. With a time selection it asks *Time selection* /
+  *Whole tracks* (`MenuTarget::RenderSelectedChoice`), as one row's render
+  does.
+- **Each selected row gets its own render**, on its own `<name> (rendered)`
+  row under it, exactly as one row's does. My reading of "render selected
+  tracks": not a mix of them into one clip.
+- **One job at a time.** `StudioHost::render_lanes` queues the rows by
+  `LaneId` (`RowQueue`), since every render adds a row and moves the indices
+  under it, and `poll_job` starts the next as each finishes. The bar says
+  *(2 of 3)*; the window hears `Finished` once, after the last, with a count.
+  A row with nothing on it is skipped and named in that line rather than
+  stopping the rest. Each row's render is its own undo step.
+- `Session::render_lanes` is the synchronous twin, as `render_lane` is.
+- The window lets go of the row selection when the render starts: the rows
+  it named move as the renders land.
+- Tests: `fontelle-app` `render_lanes.rs` and
+  `render_selected_rows_window.rs`. Written first; they could only fail by
+  not compiling, so afterwards the queue's chaining and the menu entry were
+  each switched off, and the window-door test and both menu tests failed.
+
 **2026-12-08 — the arranging-feel round, from a user's report (released
 as 0.37.0-beta.1 on Ty's word; stable after testing).** Plan and Ty's sorting: `docs/arranging-feel-round.md`.
 

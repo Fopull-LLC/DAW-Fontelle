@@ -1729,6 +1729,21 @@ pub trait StudioHost: DocumentHost {
     ) -> Result<String, String> {
         Err("this studio cannot render".to_string())
     }
+    /// Bounces **every row in `indices`**, each onto a row of its own under
+    /// it — the row menu's *Render selected lanes to audio*, for a
+    /// multi-selection. Answers when it has started, as
+    /// [`render_lane`](Self::render_lane) does, and
+    /// [`poll_job`](Self::poll_job) says it is finished once, after the last.
+    fn render_lanes(
+        &mut self,
+        indices: &[usize],
+        span: Option<(Tick, Tick)>,
+    ) -> Result<String, String> {
+        match indices {
+            [one] => self.render_lane(*one, span),
+            _ => Err("this studio cannot render several rows".to_string()),
+        }
+    }
     /// Bounces **one clip** to audio, onto a row of its own under the clip's
     /// — the clip's name menu's "Render to audio". Answers when it has
     /// started, as [`render_lane`](Self::render_lane) does.

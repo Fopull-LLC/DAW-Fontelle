@@ -353,6 +353,10 @@ struct StripDrag {
 const ZOOM_GLIDE_S: f32 = 0.25;
 const STRIP_DRAG_SLOP: f32 = 6.0;
 
+/// Where the row menu puts *Render selected lanes to audio* while several
+/// rows are selected: right under *Render to audio* (entry 2).
+const ROW_RENDER_SELECTED: usize = 3;
+
 fn reslot(slot: usize, from: usize, to: usize) -> usize {
     if slot == from {
         return to;
@@ -777,6 +781,10 @@ enum MenuTarget {
     /// Only opened when there **is** a selection to ask about; with none there
     /// is nothing to choose between and the render goes straight ahead.
     RenderChoice(usize),
+    /// The same question for **every selected row**, from the row menu's
+    /// *Render selected lanes to audio*. The row is the one right-clicked;
+    /// the set is read again when the answer comes.
+    RenderSelectedChoice(usize),
     /// The record button: *"when i click record it prompts me what i would
     /// like to record: notes, audio from mic, automation, etc."*
     RecordMode,
@@ -1091,6 +1099,7 @@ impl MenuTarget {
             | Self::ProjectOrder
             | Self::ChangeInstrument(_)
             | Self::RenderChoice(_)
+            | Self::RenderSelectedChoice(_)
             | Self::Lane(_)
             | Self::Prefab(_)
             | Self::Tempo
@@ -22724,7 +22733,8 @@ impl WindowApp {
                     .document
                     .as_ref()
                     .is_some_and(|doc| doc.can_remove_lane(*index));
-                vec![
+                let several = self.lanes_with(*index).len() > 1;
+                let mut entries = vec![
                     // Where you are looking, not the end of the list —
                     // *"right now theyre all going to the end."*
                     MenuEntry::new("Add lane above"),
@@ -22750,7 +22760,19 @@ impl WindowApp {
                     } else {
                         MenuEntry::disabled("Delete lane").after_rule()
                     },
-                ]
+                ];
+                // Ty: *"right clicking a track while multi selecting a new
+                // option [should] appear ... render selected tracks to
+                // audio."* Beside the one-row render, and only while there is
+                // a selection for it to mean; `choose_menu` shifts the rows
+                // under it back.
+                if several {
+                    entries.insert(
+                        ROW_RENDER_SELECTED,
+                        MenuEntry::new(crate::canvas::RENDER_SELECTED_ROWS),
+                    );
+                }
+                entries
             }
             // The control's own name first, greyed: a menu of one entry with
             // no heading is a menu you have to remember what you right-clicked
@@ -22798,6 +22820,11 @@ impl WindowApp {
                 MenuEntry::disabled("Render"),
                 MenuEntry::new("Time selection"),
                 MenuEntry::new("Whole track"),
+            ],
+            MenuTarget::RenderSelectedChoice(_) => vec![
+                MenuEntry::disabled("Render the selected lanes"),
+                MenuEntry::new("Time selection"),
+                MenuEntry::new("Whole tracks"),
             ],
             MenuTarget::Export => crate::canvas::export_menu_entries(self.loop_range.is_some()),
             // Both instrument menus are one list — see
@@ -24530,6 +24557,20 @@ impl WindowApp {
     }
 
     fn choose_menu(&mut self, target: &MenuTarget, index: usize) {
+        // While several rows are selected the row menu has one entry more,
+        // right after *Render to audio* (see `ROW_RENDER_SELECTED`): it is
+        // answered here, and every entry under it counts as the one it was.
+        let index = match target {
+            MenuTarget::Lane(lane) if self.lanes_with(*lane).len() > 1 => match index {
+                ROW_RENDER_SELECTED => {
+                    self.render_selected_rows(*lane);
+                    return;
+                }
+                i if i > ROW_RENDER_SELECTED => i - 1,
+                i => i,
+            },
+            _ => index,
+        };
         match (target, index) {
             (MenuTarget::Clip(id), index) => {
                 let id = *id;
@@ -24744,6 +24785,19 @@ impl WindowApp {
                     _ => None,
                 };
                 self.render_lane(lane, span);
+            }
+            // Entry 1 is the selection, entry 2 every row whole.
+            (MenuTarget::RenderSelectedChoice(lane), index) => {
+                let lanes = self.lanes_with(*lane);
+                let span = match index {
+                    1 => self
+                        .options
+                        .document
+                        .as_ref()
+                        .and_then(|doc| doc.loop_range()),
+                    _ => None,
+                };
+                self.render_rows(lanes, span);
             }
 
             // Entry 0 is the greyed heading, so the kinds start at 1 and line
@@ -28697,6 +28751,46 @@ impl WindowApp {
             Ok(message) => self.status = message,
             Err(e) => self.status = e,
         }
+        self.lane_made();
+        self.tree.invalidate(TIMELINE);
+    }
+
+    /// The row menu's *Render selected lanes to audio*: asks *time selection
+    /// or whole tracks* when there is a time selection, as one row's render
+    /// does, and otherwise starts at once.
+    fn render_selected_rows(&mut self, lane: usize) {
+        let selection = self
+            .options
+            .document
+            .as_ref()
+            .and_then(|doc| doc.loop_range());
+        match selection {
+            Some(_) => {
+                let (x, y) = self.cursor;
+                let bounds = self.layout.window;
+                self.open_menu(MenuTarget::RenderSelectedChoice(lane), x, y, bounds);
+            }
+            None => self.render_rows(self.lanes_with(lane), None),
+        }
+    }
+
+    /// Bounces each of `lanes` onto a row of its own, one after another.
+    ///
+    /// The selection is let go: every render adds a row under its own, so the
+    /// indices it holds would point at the wrong rows once they land.
+    fn render_rows(
+        &mut self,
+        lanes: Vec<usize>,
+        span: Option<(fontelle_types::Tick, fontelle_types::Tick)>,
+    ) {
+        let Some(doc) = &mut self.options.document else {
+            return;
+        };
+        match doc.render_lanes(&lanes, span) {
+            Ok(message) => self.status = message,
+            Err(e) => self.status = e,
+        }
+        self.lane_set.clear();
         self.lane_made();
         self.tree.invalidate(TIMELINE);
     }
